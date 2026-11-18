@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tpt-logos-core",
+    "crates/tpt-logos-macros",
+    "crates/tpt-logos-rewrite",
+    "crates/tpt-logos",
+    "crates/cargo-logos",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["TPT Solutions"]
+repository = "https://github.com/tpt-solutions/tpt-logos"
+keywords = ["verification", "smt", "refinement-types", "compile-time"]
+categories = ["development-tools", "rust-patterns"]
+
+[workspace.dependencies]
+tpt-logos-core = { version = "0.1.0", path = "crates/tpt-logos-core" }
+tpt-logos-macros = { version = "0.1.0", path = "crates/tpt-logos-macros" }
+tpt-logos-rewrite = { version = "0.1.0", path = "crates/tpt-logos-rewrite" }
+tpt-logos = { version = "0.1.0", path = "crates/tpt-logos" }
+syn = { version = "2", features = ["full", "visit", "extra-traits"] }
+quote = "1"
+proc-macro2 = "1"
