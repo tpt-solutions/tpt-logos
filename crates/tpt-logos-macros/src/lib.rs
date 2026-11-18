@@ -23,7 +23,7 @@ use proc_macro::TokenStream;
 /// #[tpt_logos::refine(len > 0, len <= MAX_DIM)]
 /// pub fn create_matrix(len: usize) -> usize { len }
 ///
-/// #[tpt_logos::refine(x >= 0, ensures(result > 0))]
+/// #[tpt_logos::refine(x >= 0, x < i64::MAX, ensures(result > x))]
 /// pub fn successor(x: i64) -> i64 { x + 1 }
 /// ```
 ///

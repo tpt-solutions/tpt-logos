@@ -199,6 +199,13 @@ mod tests {
     }
 
     #[test]
+    fn does_not_prove_matrix_commutativity() {
+        let runner = RewriteRunner::new();
+        let outcome = runner.check(&expr("(m* a b)"), &expr("(m* b a)"));
+        assert!(!outcome.proved);
+    }
+
+    #[test]
     fn respects_tiny_node_budget() {
         let runner = RewriteRunner::new()
             .with_node_limit(3)

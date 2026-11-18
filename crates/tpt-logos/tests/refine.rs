@@ -8,7 +8,7 @@ fn create_matrix(len: usize) -> usize {
     len
 }
 
-#[refine(x >= 0, ensures(result > x))]
+#[refine(x >= 0, x < i64::MAX, ensures(result > x))]
 fn successor(x: i64) -> i64 {
     x + 1
 }
@@ -29,8 +29,8 @@ fn distributivity(a: i64, b: i64, c: i64) {
 }
 
 #[rewrite]
-fn matrix_commutativity(a: i64, b: i64) {
-    tpt_logos::assert_eq!(a.matmul(b), b.matmul(a));
+fn matrix_associativity(a: i64, b: i64, c: i64) {
+    tpt_logos::assert_eq!(a.matmul(b).matmul(c), a.matmul(b.matmul(c)));
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn refined_functions_keep_their_runtime_behaviour() {
     assert_eq!(bytes[0], 9);
 
     distributivity(2, 3, 4);
-    matrix_commutativity(5, 6);
+    matrix_associativity(5, 6, 7);
 }
 
 #[test]

@@ -127,7 +127,7 @@ pub fn discharge(
     let mut oracle_notes = Vec::new();
     let mut pruned_assertions = 0;
 
-    if options.allow_oracle {
+    if options.allow_oracle && expected == Expect::Unsat {
         if let Some(oracle) = oracle.as_mut() {
             let oracle_name = oracle.name().to_string();
             let probe_timeout = options.timeout.unwrap_or(Duration::from_secs(5));
@@ -359,11 +359,12 @@ mod tests {
         if !z3_available() {
             return;
         }
-        let mut query = SmtQuery::new("test:oracle").expect(Expect::Sat);
+        let mut query = SmtQuery::new("test:oracle").expect(Expect::Unsat);
         query.declare_int("x");
         query.assert("(> x 0)");
+        query.assert("(< x 0)");
         query.assert("(> (* x x) -1)");
-        let mut oracle = MockOracle::new(crate::oracle::OracleAdvice::prune(vec![0]));
+        let mut oracle = MockOracle::new(crate::oracle::OracleAdvice::prune(vec![0, 1]));
         let report = discharge(
             &query,
             &DischargeOptions {
@@ -376,5 +377,32 @@ mod tests {
         assert!(report.passed());
         assert_eq!(report.pruned_assertions, 1);
         assert_eq!(oracle.calls, 1);
+    }
+
+    #[test]
+    fn oracle_does_not_prune_consistency_checks() {
+        if !z3_available() {
+            return;
+        }
+        // If the oracle were allowed to drop the contradictory premise, this
+        // `sat` check would incorrectly pass. Tier 2 must never mask an
+        // inconsistent refinement set.
+        let mut query = SmtQuery::new("test:oracle-sat").expect(Expect::Sat);
+        query.declare_int("x");
+        query.assert("(> x 0)");
+        query.assert("(< x 0)");
+        let mut oracle = MockOracle::new(crate::oracle::OracleAdvice::prune(vec![0]));
+        let report = discharge(
+            &query,
+            &DischargeOptions {
+                use_cache: false,
+                ..Default::default()
+            },
+            Some(&mut oracle),
+        )
+        .unwrap();
+        assert!(!report.passed());
+        assert_eq!(report.pruned_assertions, 0);
+        assert_eq!(oracle.calls, 0);
     }
 }

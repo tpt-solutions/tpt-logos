@@ -1,0 +1,7 @@
+error: tpt-logos `refine` on `wide`: parameter `x` uses `u128`, which is not supported by the current integer model: u128::MAX does not fit in the engine's bound representation. Use `u64` or `i128`, or move the proof behind a helper that takes a bounded integer.
+ --> tests/ui/fail/u128_param.rs:3:1
+  |
+3 | #[refine(x >= 0)]
+  | ^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `refine` (in Nightly builds, run with -Z macro-backtrace for more info)

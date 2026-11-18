@@ -13,11 +13,10 @@ use syn::visit::Visit;
 use syn::{Block, Expr, FnArg, ImplItemFn, ItemFn, Pat, Stmt, Token, Type};
 
 use tpt_logos_core::engine::predicate::Lowerer;
-use tpt_logos_core::engine::smt::{Expect, SmtQuery};
-use tpt_logos_core::proof::ProofStatus;
+use tpt_logos_core::engine::smt::{Expect, SmtQuery, Sort};
 use tpt_logos_core::ConstResolver;
 
-use crate::common::{discharge_obligation, fail_tokens, is_integer_type, proof, render};
+use crate::common::{discharge_obligation, fail_tokens, is_integer_type, render};
 
 pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     match expand_inner(attr, &item) {
@@ -68,7 +67,10 @@ fn expand_inner(attr: TokenStream, item: &TokenStream) -> Result<(), String> {
         })?);
     }
 
-    let bounds = param_bounds(&params, &consts);
+    let bounds = param_bounds(&params)
+        .map_err(|error| format!("tpt-logos `refine` on `{name}`: {error}"))?;
+    let ret_bounds = return_type_bounds(&signature)
+        .map_err(|error| format!("tpt-logos `refine` on `{name}`: {error}"))?;
 
     // Tier 1/2: the refinement set must have a model.
     let mut consistency = SmtQuery::new(format!("refine:{name}:pre")).expect(Expect::Sat);
@@ -100,6 +102,7 @@ fn expand_inner(attr: TokenStream, item: &TokenStream) -> Result<(), String> {
             &params,
             &consts,
             &bounds,
+            ret_bounds,
             &premises,
             &postconditions,
             &mut lowerer,
@@ -116,11 +119,20 @@ fn prove_postconditions(
     params: &BTreeMap<String, Type>,
     consts: &ConstResolver,
     bounds: &BTreeMap<String, (i128, i128)>,
+    ret_bounds: Option<(i128, i128)>,
     premises: &[String],
     postconditions: &[Expr],
     lowerer: &mut Lowerer<'_>,
 ) -> Result<(), String> {
     let body = tail_expression(block)?;
+
+    // `ensures` clauses get the same fail-closed name resolution as
+    // preconditions. `result`/`ret` are bound to the body below.
+    let mut post_paths = PathCollector::default();
+    for postcondition in postconditions {
+        post_paths.visit_expr(postcondition);
+    }
+    validate_paths(&post_paths.paths, params, consts, true)?;
 
     let mut body_paths = PathCollector::default();
     body_paths.visit_expr(body);
@@ -134,6 +146,45 @@ fn prove_postconditions(
         )
     })?;
 
+    // Rust integer arithmetic can panic or wrap. Prove the returned term fits
+    // the function's return type before assuming that range in the `ensures`
+    // query. This is what catches `x + 1` at `i64::MAX`.
+    if let Some((min, max)) = ret_bounds {
+        if body_term.sort != Sort::Int {
+            return Err(format!(
+                "tpt-logos `refine` on `{name}`: the function returns an integer type, but the \
+                 tail expression is not arithmetic, so its range cannot be checked.\nBody: {}",
+                render(body)
+            ));
+        }
+        let mut range = SmtQuery::new(format!("refine:{name}:range")).expect(Expect::Unsat);
+        declare_params(&mut range, params);
+        for (param, (low, high)) in bounds {
+            range.assert(format!("(>= {param} {low})"));
+            range.assert(format!("(<= {param} {high})"));
+        }
+        for premise in premises {
+            range.assert(premise.clone());
+        }
+        range.assert(format!(
+            "(or (< {} {min}) (> {} {max}))",
+            body_term.text, body_term.text
+        ));
+        lowerer.apply_declarations(&mut range);
+
+        let report = discharge_obligation(&range, &tpt_logos_core::DischargeOptions::default())
+            .map_err(|error| format!("tpt-logos `refine` on `{name}`: {error}"))?;
+        if !report.passed() {
+            return Err(format!(
+                "tpt-logos `refine` on `{name}`: the returned expression is not provably within \
+                 the return type's range [{min}, {max}]. Add a precondition that rules out \
+                 overflow, or use checked/saturating arithmetic.\nBody: {}",
+                render(body)
+            ));
+        }
+    }
+
+    let body_text = body_term.text.clone();
     lowerer.bind("result", body_term.clone());
     lowerer.bind("ret", body_term);
 
@@ -145,6 +196,10 @@ fn prove_postconditions(
     }
     for premise in premises {
         governed.assert(premise.clone());
+    }
+    if let Some((min, max)) = ret_bounds {
+        governed.assert(format!("(>= {body_text} {min})"));
+        governed.assert(format!("(<= {body_text} {max})"));
     }
     for postcondition in postconditions {
         let lowered = lowerer.lower_predicate(postcondition).map_err(|error| {
@@ -165,11 +220,6 @@ fn prove_postconditions(
             report.failure_message()
         ));
     }
-    proof(
-        ProofStatus::Passed,
-        &format!("refine:{name}:ensures"),
-        "postcondition proved",
-    );
     Ok(())
 }
 
@@ -191,7 +241,7 @@ fn parse_predicates(attr: TokenStream) -> Result<Vec<Expr>, String> {
     Ok(exprs.into_iter().collect())
 }
 
-/// `ensures(p1, p2)` (or `requires(...)`) unwraps into multiple predicates.
+/// `ensures(p1, p2)` (or `post(...)`) unwraps into multiple predicates.
 fn unwrap_ensures(expr: &Expr) -> Option<Vec<Expr>> {
     let Expr::Call(call) = expr else {
         return None;
@@ -228,39 +278,58 @@ fn declare_params(query: &mut SmtQuery, params: &BTreeMap<String, Type>) {
 }
 
 /// Type-driven bounds make the proof model closer to Rust semantics.
-fn param_bounds(
-    params: &BTreeMap<String, Type>,
-    consts: &ConstResolver,
-) -> BTreeMap<String, (i128, i128)> {
-    let _ = consts;
+fn param_bounds(params: &BTreeMap<String, Type>) -> Result<BTreeMap<String, (i128, i128)>, String> {
     let mut bounds = BTreeMap::new();
     for (name, ty) in params {
-        let Type::Path(path) = ty else {
-            continue;
-        };
-        let Some(segment) = path.path.segments.last() else {
-            continue;
-        };
-        let bound = match segment.ident.to_string().as_str() {
-            "u8" => Some((0, u8::MAX as i128)),
-            "u16" => Some((0, u16::MAX as i128)),
-            "u32" => Some((0, u32::MAX as i128)),
-            "u64" => Some((0, u64::MAX as i128)),
-            "u128" => Some((0, u128::MAX as i128)),
-            "usize" => Some((0, usize::MAX as i128)),
-            "i8" => Some((i8::MIN as i128, i8::MAX as i128)),
-            "i16" => Some((i16::MIN as i128, i16::MAX as i128)),
-            "i32" => Some((i32::MIN as i128, i32::MAX as i128)),
-            "i64" => Some((i64::MIN as i128, i64::MAX as i128)),
-            "i128" => Some((i128::MIN, i128::MAX)),
-            "isize" => Some((isize::MIN as i128, isize::MAX as i128)),
-            _ => None,
-        };
-        if let Some(bound) = bound {
+        if let Some(bound) = integer_type_bounds(ty, &format!("parameter `{name}`"))? {
             bounds.insert(name.clone(), bound);
         }
     }
-    bounds
+    Ok(bounds)
+}
+
+/// The range of the declared return type, when it is an integer.
+fn return_type_bounds(signature: &syn::Signature) -> Result<Option<(i128, i128)>, String> {
+    match &signature.output {
+        syn::ReturnType::Default => Ok(None),
+        syn::ReturnType::Type(_, ty) => integer_type_bounds(ty, "return type"),
+    }
+}
+
+/// Bounds for the integer types the engine can represent in `i128`.
+///
+/// `u128` is rejected explicitly: `u128::MAX as i128` is `-1`, which would
+/// produce a contradictory `[0, -1]` range and either reject every obligation
+/// or (worse) hide the problem in a later query.
+fn integer_type_bounds(ty: &Type, context: &str) -> Result<Option<(i128, i128)>, String> {
+    let Type::Path(path) = ty else {
+        return Ok(None);
+    };
+    let Some(segment) = path.path.segments.last() else {
+        return Ok(None);
+    };
+    let bounds = match segment.ident.to_string().as_str() {
+        "u8" => Some((0, u8::MAX as i128)),
+        "u16" => Some((0, u16::MAX as i128)),
+        "u32" => Some((0, u32::MAX as i128)),
+        "u64" => Some((0, u64::MAX as i128)),
+        "u128" => {
+            return Err(format!(
+                "{context} uses `u128`, which is not supported by the current integer model: \
+                 u128::MAX does not fit in the engine's bound representation. Use `u64` or \
+                 `i128`, or move the proof behind a helper that takes a bounded integer."
+            ))
+        }
+        "usize" => Some((0, usize::MAX as i128)),
+        "i8" => Some((i8::MIN as i128, i8::MAX as i128)),
+        "i16" => Some((i16::MIN as i128, i16::MAX as i128)),
+        "i32" => Some((i32::MIN as i128, i32::MAX as i128)),
+        "i64" => Some((i64::MIN as i128, i64::MAX as i128)),
+        "i128" => Some((i128::MIN, i128::MAX)),
+        "isize" => Some((isize::MIN as i128, isize::MAX as i128)),
+        _ => None,
+    };
+    Ok(bounds)
 }
 
 fn tail_expression(block: &Block) -> Result<&Expr, String> {
@@ -349,7 +418,7 @@ fn validate_paths(
                  `LOGOS_CONST_{name}` environment variable."
             ));
         }
-        if consts.resolve_path(segments).is_none() {
+        if consts.resolve_primitive(segments).is_none() {
             return Err(format!(
                 "tpt-logos: unknown qualified name `{}` in a refinement predicate; declare the \
                  final segment in `logos.consts` or `LOGOS_CONST_*`.",
@@ -358,4 +427,50 @@ fn validate_paths(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syn::parse_quote;
+
+    #[test]
+    fn rejects_u128_parameters() {
+        let item: ItemFn = parse_quote!(
+            fn wide(x: u128) -> u128 {
+                x
+            }
+        );
+        let params = collect_params(&item.sig);
+        let error = param_bounds(&params).unwrap_err();
+        assert!(error.contains("u128"), "{error}");
+    }
+
+    #[test]
+    fn bounds_known_integer_types() {
+        let item: ItemFn = parse_quote!(
+            fn sample(x: i64, y: u8) -> u16 {
+                y as u16
+            }
+        );
+        let params = collect_params(&item.sig);
+        let bounds = param_bounds(&params).unwrap();
+        assert_eq!(bounds["x"], (i64::MIN as i128, i64::MAX as i128));
+        assert_eq!(bounds["y"], (0, u8::MAX as i128));
+        assert_eq!(
+            return_type_bounds(&item.sig).unwrap(),
+            Some((0, u16::MAX as i128))
+        );
+    }
+
+    #[test]
+    fn rejects_u128_return_types() {
+        let item: ItemFn = parse_quote!(
+            fn wide(x: u64) -> u128 {
+                x as u128
+            }
+        );
+        let error = return_type_bounds(&item.sig).unwrap_err();
+        assert!(error.contains("u128"), "{error}");
+    }
 }

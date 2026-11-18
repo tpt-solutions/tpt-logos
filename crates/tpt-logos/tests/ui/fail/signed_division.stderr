@@ -1,0 +1,8 @@
+error: tpt-logos `refine` on `half`: `ensures` needs an arithmetic tail expression, but the body could not be translated: tpt-logos cannot translate `x / 2` into SMT: `/` is not modelled: Rust truncates signed division toward zero, while SMT `div` is Euclidean. Use multiplication or a bound, or move the division outside the predicate
+       Body: x / 2
+ --> tests/ui/fail/signed_division.rs:3:1
+  |
+3 | #[refine(x == -3, ensures(result == -2))]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `refine` (in Nightly builds, run with -Z macro-backtrace for more info)

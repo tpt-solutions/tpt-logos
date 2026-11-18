@@ -1,8 +1,13 @@
 //! The built-in algebraic rule set.
 //!
-//! Rules are bidirectional unless one direction would loop (annihilation by
-//! zero). They are deliberately small: equality saturation should finish in
-//! milliseconds for the expression sizes tpt-math generates.
+//! Rules are one-way normalizations (`=>` rewrites left to right). The set is
+//! deliberately small: equality saturation should finish in milliseconds for
+//! the expression sizes tpt-math generates.
+//!
+//! Matrix addition and multiplication are untyped here. The matrix rules assume
+//! compatible shapes; shape/dimension analysis is not part of the language yet.
+//! Matrix multiplication is **not** commutative, so no commutativity rule is
+//! provided for `m*`.
 
 use egg::{rewrite as rw, Rewrite};
 
@@ -40,7 +45,6 @@ pub fn builtin_rules() -> Vec<MathRewrite> {
         // Matrix algebra shares addition/multiplication laws
         rw!("madd-comm"; "(m+ ?a ?b)" => "(m+ ?b ?a)"),
         rw!("madd-assoc"; "(m+ (m+ ?a ?b) ?c)" => "(m+ ?a (m+ ?b ?c))"),
-        rw!("mmul-comm"; "(m* ?a ?b)" => "(m* ?b ?a)"),
         rw!("mmul-assoc"; "(m* (m* ?a ?b) ?c)" => "(m* ?a (m* ?b ?c))"),
         rw!("mdistribute-right"; "(m* ?a (m+ ?b ?c))" => "(m+ (m* ?a ?b) (m* ?a ?c))"),
         rw!("mdistribute-left"; "(m* (m+ ?a ?b) ?c)" => "(m+ (m* ?a ?c) (m* ?b ?c))"),
@@ -70,7 +74,6 @@ pub fn builtin_rule_names() -> Vec<&'static str> {
         "max-idem",
         "madd-comm",
         "madd-assoc",
-        "mmul-comm",
         "mmul-assoc",
         "mdistribute-right",
         "mdistribute-left",
@@ -88,5 +91,10 @@ mod tests {
         for (rule, name) in rules.iter().zip(builtin_rule_names()) {
             assert_eq!(rule.name.as_str(), name);
         }
+    }
+
+    #[test]
+    fn matrix_commutativity_is_not_a_builtin_rule() {
+        assert!(!builtin_rule_names().contains(&"mmul-comm"));
     }
 }

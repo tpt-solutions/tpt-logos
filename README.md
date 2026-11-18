@@ -42,8 +42,9 @@ pub fn create_matrix(len: usize) -> usize {
     len
 }
 
-// Postconditions are proved against the returned expression.
-#[refine(x >= 0, ensures(result > x))]
+// Postconditions are proved against the returned expression. The explicit
+// upper bound is required: `x + 1` overflows at `i64::MAX`.
+#[refine(x >= 0, x < i64::MAX, ensures(result > x))]
 pub fn successor(x: i64) -> i64 {
     x + 1
 }
@@ -66,6 +67,12 @@ pub fn distributivity(a: i64, b: i64, c: i64) {
 }
 ```
 
+Preconditions are assumptions for the proof, not runtime checks: `#[refine]`
+proves the body under the stated preconditions and does not insert an `assert!`
+at call sites. Pair it with a checked constructor or a `debug_assert!` when the
+precondition must hold at runtime. `ensures` proofs also include a range check,
+so contracts such as `result > x` require an overflow-free precondition.
+
 Constants such as `MAX_DIM` are resolved from a `logos.consts` file in the crate
 root, `LOGOS_CONST_*` environment variables, or the built-in integer limits
 (`U8_MAX`, `I64_MIN`, …).
@@ -79,7 +86,7 @@ MAX_DIM = 1024
 
 | Tier | Command | Behaviour |
 | --- | --- | --- |
-| **1** | `cargo check` | Cached Z3 obligations. Unchanged queries cost 0 ms. |
+| **1** | `cargo check` | Cached verdicts; unchanged queries avoid a solver query. |
 | **2** | `cargo check --features tpt-logos/eve-prune` | An oracle (`LOGOS_ORACLE_CMD`) may prune irrelevant assertions before Z3. |
 | **3** | `cargo logos verify` | Full, uncached, unpruned pipeline with a proof log; used in CI. |
 

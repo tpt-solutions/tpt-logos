@@ -57,6 +57,9 @@ License: MIT OR Apache-2.0 · Copyright TPT Solutions
   `--config 'patch.crates-io.<dep>.path="crates/<dep>"'`.
 - Publish order: `tpt-logos-core` → `tpt-logos-rewrite` → `tpt-logos-macros` →
   `tpt-logos` → `cargo-logos`. See `docs/release.md` and `scripts/publish.sh`.
-- Release gate: `cargo logos verify --clean --require-proofs` (16 obligations
-  proved, 0 cached, 0 failed). Proof records are written per compiler process
-  (`<LOGOS_PROOF_LOG>.<pid>.log`) and aggregated by the CLI.
+- Release gate: `cargo logos verify --clean --require-proofs` (16 proof records
+  across all targets, 0 cached, 0 failed). Repeated labels are the same
+  obligation re-expanded for the test and example targets; the range check adds
+  one `refine:<fn>:range` record per `ensures` function. Proof records are
+  written per compiler process (`<LOGOS_PROOF_LOG>.<pid>.log`) and aggregated by
+  the CLI.

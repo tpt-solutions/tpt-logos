@@ -4,12 +4,17 @@
 //! like in practice):
 //!
 //! * integer literals, boolean literals and named constants,
-//! * `+ - * / %`, unary `-`,
+//! * `+ - *`, unary `-`,
 //! * `== != < <= > >=`, `&& || !`,
 //! * `min`, `max`, `abs`, `clamp` calls,
 //! * `.len()` / `.capacity()` / `.count()` and field access lowered to integer
 //!   symbols,
 //! * `if cond { a } else { b }` as an SMT `ite`.
+//!
+//! `/`, `%` and `as` casts are deliberately rejected. Rust truncates signed
+//! division toward zero and casts truncate/sign-extend, while SMT `div`/`mod`
+//! are Euclidean and a cast cannot be treated as a no-op. Rejecting them keeps
+//! the translation sound; modelling them exactly is tracked separately.
 //!
 //! Everything else is rejected with a precise message instead of being guessed
 //! at. Verification is fail-closed: unsupported syntax cannot become a proof.
@@ -133,7 +138,12 @@ impl<'a> Lowerer<'a> {
             Expr::Paren(paren) => self.lower(&paren.expr),
             Expr::Group(group) => self.lower(&group.expr),
             Expr::Reference(reference) => self.lower(&reference.expr),
-            Expr::Cast(cast) => self.lower(&cast.expr),
+            Expr::Cast(_) => Err(LowerError::unsupported(
+                expr,
+                "`as` casts are not modelled: Rust casts truncate or sign-extend, so treating \
+                 a cast as a no-op would be unsound. Remove the cast, or move it outside the \
+                 predicate",
+            )),
             Expr::Lit(lit) => self.lower_lit(&lit.lit, expr),
             Expr::Path(path) => self.lower_path(path, expr),
             Expr::Unary(unary) => self.lower_unary(unary, expr),
@@ -330,37 +340,48 @@ impl<'a> Lowerer<'a> {
     fn lower_binary(&mut self, binary: &syn::ExprBinary, expr: &Expr) -> Result<Term, LowerError> {
         let lhs = self.lower(&binary.left)?;
         let rhs = self.lower(&binary.right)?;
-        let (op, sort) = match binary.op {
-            BinOp::Add(_) => ("+", Sort::Int),
-            BinOp::Sub(_) => ("-", Sort::Int),
-            BinOp::Mul(_) => ("*", Sort::Int),
-            BinOp::Div(_) => ("div", Sort::Int),
-            BinOp::Rem(_) => ("mod", Sort::Int),
-            BinOp::Eq(_) => ("=", Sort::Bool),
-            BinOp::Ne(_) => ("distinct", Sort::Bool),
-            BinOp::Lt(_) => ("<", Sort::Bool),
-            BinOp::Le(_) => ("<=", Sort::Bool),
-            BinOp::Gt(_) => (">", Sort::Bool),
-            BinOp::Ge(_) => (">=", Sort::Bool),
-            BinOp::And(_) => ("and", Sort::Bool),
-            BinOp::Or(_) => ("or", Sort::Bool),
-            BinOp::BitAnd(_)
-            | BinOp::BitOr(_)
-            | BinOp::BitXor(_)
-            | BinOp::Shl(_)
-            | BinOp::Shr(_) => {
-                return Err(LowerError::unsupported(
+        let (op, sort) =
+            match binary.op {
+                BinOp::Add(_) => ("+", Sort::Int),
+                BinOp::Sub(_) => ("-", Sort::Int),
+                BinOp::Mul(_) => ("*", Sort::Int),
+                BinOp::Div(_) => return Err(LowerError::unsupported(
                     expr,
-                    "bitwise and shift operators are not modelled; use arithmetic bounds",
-                ))
-            }
-            _ => {
-                return Err(LowerError::unsupported(
+                    "`/` is not modelled: Rust truncates signed division toward zero, while SMT \
+                     `div` is Euclidean. Use multiplication or a bound, or move the division \
+                     outside the predicate",
+                )),
+                BinOp::Rem(_) => return Err(LowerError::unsupported(
                     expr,
-                    "compound assignment or unsupported operator",
-                ))
-            }
-        };
+                    "`%` is not modelled: Rust's remainder takes the sign of the dividend, while \
+                     SMT `mod` is Euclidean. Use a bound, or move the remainder outside the \
+                     predicate",
+                )),
+                BinOp::Eq(_) => ("=", Sort::Bool),
+                BinOp::Ne(_) => ("distinct", Sort::Bool),
+                BinOp::Lt(_) => ("<", Sort::Bool),
+                BinOp::Le(_) => ("<=", Sort::Bool),
+                BinOp::Gt(_) => (">", Sort::Bool),
+                BinOp::Ge(_) => (">=", Sort::Bool),
+                BinOp::And(_) => ("and", Sort::Bool),
+                BinOp::Or(_) => ("or", Sort::Bool),
+                BinOp::BitAnd(_)
+                | BinOp::BitOr(_)
+                | BinOp::BitXor(_)
+                | BinOp::Shl(_)
+                | BinOp::Shr(_) => {
+                    return Err(LowerError::unsupported(
+                        expr,
+                        "bitwise and shift operators are not modelled; use arithmetic bounds",
+                    ))
+                }
+                _ => {
+                    return Err(LowerError::unsupported(
+                        expr,
+                        "compound assignment or unsupported operator",
+                    ))
+                }
+            };
 
         if matches!(op, "and" | "or") && (lhs.sort != Sort::Bool || rhs.sort != Sort::Bool) {
             return Err(LowerError::unsupported(
@@ -370,7 +391,7 @@ impl<'a> Lowerer<'a> {
         }
         if matches!(
             op,
-            "+" | "-" | "*" | "div" | "mod" | "<" | "<=" | ">" | ">=" | "=" | "distinct"
+            "+" | "-" | "*" | "<" | "<=" | ">" | ">=" | "=" | "distinct"
         ) && (lhs.sort != Sort::Int || rhs.sort != Sort::Int)
         {
             return Err(LowerError::unsupported(
@@ -482,17 +503,7 @@ impl<'a> Lowerer<'a> {
 }
 
 fn resolve_const(consts: &ConstResolver, segments: &[String]) -> Option<(String, i128)> {
-    if let Some(found) = consts.resolve_path(segments) {
-        return Some(found);
-    }
-    // `usize::MAX` style primitive paths map to the built-in `USIZE_MAX`.
-    if segments.len() == 2 {
-        let candidate = format!("{}_{}", segments[0], segments[1]).to_uppercase();
-        if let Some(value) = consts.resolve(&candidate) {
-            return Some((candidate, value));
-        }
-    }
-    None
+    consts.resolve_primitive(segments)
 }
 
 /// Make a valid SMT-LIB symbol out of an arbitrary Rust-ish name.
@@ -573,5 +584,32 @@ mod tests {
             .lower(&parse_quote!(items[0]))
             .unwrap_err();
         assert!(err.message.contains("indexing"));
+    }
+
+    #[test]
+    fn rejects_casts_instead_of_ignoring_them() {
+        let consts = ConstResolver::builtin();
+        let err = Lowerer::new(&consts)
+            .lower(&parse_quote!((x as i32) as i64))
+            .unwrap_err();
+        assert!(err.message.contains("`as` casts are not modelled"));
+    }
+
+    #[test]
+    fn rejects_division() {
+        let consts = ConstResolver::builtin();
+        let err = Lowerer::new(&consts)
+            .lower(&parse_quote!(x / 2))
+            .unwrap_err();
+        assert!(err.message.contains("`/` is not modelled"));
+    }
+
+    #[test]
+    fn rejects_remainder() {
+        let consts = ConstResolver::builtin();
+        let err = Lowerer::new(&consts)
+            .lower(&parse_quote!(x % 2))
+            .unwrap_err();
+        assert!(err.message.contains("`%` is not modelled"));
     }
 }

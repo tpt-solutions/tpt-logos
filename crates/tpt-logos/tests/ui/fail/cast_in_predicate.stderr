@@ -1,0 +1,8 @@
+error: tpt-logos `refine` on `cast`: `ensures` needs an arithmetic tail expression, but the body could not be translated: tpt-logos cannot translate `(x as i32) as i64` into SMT: `as` casts are not modelled: Rust casts truncate or sign-extend, so treating a cast as a no-op would be unsound. Remove the cast, or move it outside the predicate
+       Body: (x as i32) as i64
+ --> tests/ui/fail/cast_in_predicate.rs:3:1
+  |
+3 | #[refine(ensures(result == (x as i32) as i64))]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `refine` (in Nightly builds, run with -Z macro-backtrace for more info)

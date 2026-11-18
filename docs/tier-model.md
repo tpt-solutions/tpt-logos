@@ -8,16 +8,18 @@ proofs**. Every tier uses the same engine; they differ in caching and guidance.
 `cargo check` expands each macro. For every obligation the engine:
 
 1. lowers predicates to SMT-LIB v2,
-2. fingerprints the query (declarations, assertions, expected answer, engine and
-   Z3 versions),
+2. fingerprints the query (declarations, assertions, expected answer and engine
+   version), then validates the configured Z3 binary and reads its version,
 3. looks up `target/logos-cache/v1/<hash>.txt`,
-4. calls Z3 only on a miss,
+4. asks Z3 for a verdict only on a miss,
 5. records the verdict for the proof log (if configured).
 
-An unchanged function skips Z3 entirely. The cache never stores `unknown`, and a
+An unchanged obligation avoids a solver query; the engine still validates the
+configured solver binary. The cache never stores `unknown`, and a
 missing/corrupt cache entry is a miss — never a proof.
 
-**Cost:** first build O(queries), incremental builds O(0) for unchanged queries.
+**Cost:** first build O(queries); incremental builds avoid solver queries for
+unchanged obligations.
 
 ## Tier 2 — AI-pruned path
 
@@ -79,6 +81,7 @@ members so macros re-expand; use in CI), `--keep-cache` (debug only),
 | `unknown` | compile error |
 | Refinement set unsatisfiable | compile error (contradictory predicates) |
 | `ensures` violated | compile error with a model |
+| Return value outside the declared integer range | compile error (add an overflow-free precondition) |
 | Unknown constant or free name | compile error |
 | Rewrite budget exhausted | compile error |
 | Unknown capability / missing right | compile error |

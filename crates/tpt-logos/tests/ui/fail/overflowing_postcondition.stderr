@@ -1,0 +1,8 @@
+error: tpt-logos `refine` on `successor`: the returned expression is not provably within the return type's range [-9223372036854775808, 9223372036854775807]. Add a precondition that rules out overflow, or use checked/saturating arithmetic.
+       Body: x + 1
+ --> tests/ui/fail/overflowing_postcondition.rs:5:1
+  |
+5 | #[refine(x >= 0, ensures(result > x))]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `refine` (in Nightly builds, run with -Z macro-backtrace for more info)

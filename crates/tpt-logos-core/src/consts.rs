@@ -111,6 +111,21 @@ impl ConstResolver {
         self.resolve(last).map(|value| (last.clone(), value))
     }
 
+    /// Resolve a path, including primitive-limit aliases such as
+    /// `i64::MAX` → `I64_MAX` and `usize::MAX` → `USIZE_MAX`.
+    pub fn resolve_primitive(&self, segments: &[String]) -> Option<(String, i128)> {
+        if let Some(found) = self.resolve_path(segments) {
+            return Some(found);
+        }
+        if segments.len() == 2 {
+            let candidate = format!("{}_{}", segments[0], segments[1]).to_uppercase();
+            if let Some(value) = self.resolve(&candidate) {
+                return Some((candidate, value));
+            }
+        }
+        None
+    }
+
     /// All known names, for diagnostics.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.values.keys().map(String::as_str)
@@ -163,6 +178,16 @@ mod tests {
         assert_eq!(
             resolver.resolve_path(&segments),
             Some(("MAX_DIM".into(), 1024))
+        );
+    }
+
+    #[test]
+    fn resolves_primitive_limit_paths() {
+        let resolver = ConstResolver::builtin();
+        let segments = vec!["i64".to_string(), "MAX".to_string()];
+        assert_eq!(
+            resolver.resolve_primitive(&segments),
+            Some(("I64_MAX".into(), i64::MAX as i128))
         );
     }
 }

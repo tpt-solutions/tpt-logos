@@ -55,7 +55,9 @@ pub struct Z3Config {
     /// Path to the `z3` executable.
     pub path: PathBuf,
     /// Per-query timeout passed to Z3 as `-t:<ms>` (Z3 interprets this in
-    /// milliseconds). The process is also killed after `timeout + grace`.
+    /// milliseconds). This is a *soft* timeout: it aborts the current query but
+    /// does not terminate a stuck process. A hard process watchdog is not
+    /// implemented yet.
     pub timeout: Duration,
 }
 

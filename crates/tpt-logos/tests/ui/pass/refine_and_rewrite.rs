@@ -6,7 +6,7 @@ fn bounded(len: usize) -> usize {
     len
 }
 
-#[refine(x >= 0, ensures(result > x))]
+#[refine(x >= 0, x < i64::MAX, ensures(result > x))]
 fn successor(x: i64) -> i64 {
     x + 1
 }

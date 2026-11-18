@@ -10,7 +10,7 @@ pub fn create_matrix(len: usize) -> usize {
     len
 }
 
-#[refine(x >= 0, ensures(result > x))]
+#[refine(x >= 0, x < i64::MAX, ensures(result > x))]
 pub fn successor(x: i64) -> i64 {
     x + 1
 }
