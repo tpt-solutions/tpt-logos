@@ -1,0 +1,23 @@
+[package]
+name = "tpt-logos"
+description = "Compile-time verification orchestration: refinement types, capability proofs and equality saturation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[dependencies]
+tpt-logos-core = { workspace = true }
+tpt-logos-macros = { workspace = true }
+tpt-logos-rewrite = { workspace = true }
+
+[features]
+default = []
+eve-prune = ["tpt-logos-core/eve-prune", "tpt-logos-macros/eve-prune"]
+
+[dev-dependencies]
+trybuild = { workspace = true }

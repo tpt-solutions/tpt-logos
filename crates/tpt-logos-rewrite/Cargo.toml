@@ -1,0 +1,16 @@
+[package]
+name = "tpt-logos-rewrite"
+description = "Egg-backed equality saturation for tpt-math expressions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tpt-logos-core = { workspace = true }
+egg = { workspace = true }
+syn = { workspace = true }
+quote = { workspace = true }

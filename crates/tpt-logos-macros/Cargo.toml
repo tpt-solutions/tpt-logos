@@ -1,0 +1,24 @@
+[package]
+name = "tpt-logos-macros"
+description = "Procedural macros for compile-time refinement, capability and equality proofs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+tpt-logos-core = { workspace = true }
+tpt-logos-rewrite = { workspace = true }
+syn = { workspace = true }
+quote = { workspace = true }
+proc-macro2 = { workspace = true }
+
+[features]
+default = []
+eve-prune = ["tpt-logos-core/eve-prune"]

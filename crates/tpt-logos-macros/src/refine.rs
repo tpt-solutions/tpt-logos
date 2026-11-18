@@ -1,0 +1,361 @@
+//! `#[logos::refine(...)]` — compile-time refinement obligations.
+//!
+//! Preconditions are checked for consistency and postconditions (`ensures`) are
+//! proved against the function's tail expression. The function itself is emitted
+//! unchanged: there is zero runtime representation of the proof.
+
+use std::collections::BTreeMap;
+
+use proc_macro2::TokenStream;
+use syn::parse::Parser;
+use syn::punctuated::Punctuated;
+use syn::visit::Visit;
+use syn::{Block, Expr, FnArg, ImplItemFn, ItemFn, Pat, Stmt, Token, Type};
+
+use tpt_logos_core::engine::predicate::Lowerer;
+use tpt_logos_core::engine::smt::{Expect, SmtQuery};
+use tpt_logos_core::proof::ProofStatus;
+use tpt_logos_core::ConstResolver;
+
+use crate::common::{discharge_obligation, fail_tokens, is_integer_type, proof, render};
+
+pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match expand_inner(attr, &item) {
+        Ok(()) => item,
+        Err(message) => fail_tokens(message, item),
+    }
+}
+
+fn expand_inner(attr: TokenStream, item: &TokenStream) -> Result<(), String> {
+    let (name, signature, block) = parse_function(item)?;
+
+    let exprs = parse_predicates(attr)?;
+    if exprs.is_empty() {
+        return Err(format!(
+            "tpt-logos `refine` on `{name}`: expected at least one predicate, e.g. #[refine(len > 0)]"
+        ));
+    }
+
+    let mut preconditions = Vec::new();
+    let mut postconditions = Vec::new();
+    for expr in exprs {
+        if let Some(inner) = unwrap_ensures(&expr) {
+            postconditions.extend(inner);
+        } else {
+            preconditions.push(expr);
+        }
+    }
+
+    let consts = ConstResolver::from_environment();
+    let params = collect_params(&signature);
+
+    // Fail-closed name resolution: every free name must be a parameter, a known
+    // constant, or `self`.
+    let mut pre_paths = PathCollector::default();
+    for predicate in &preconditions {
+        pre_paths.visit_expr(predicate);
+    }
+    validate_paths(&pre_paths.paths, &params, &consts, false)?;
+
+    let mut lowerer = Lowerer::new(&consts);
+    let mut premises = Vec::new();
+    for predicate in &preconditions {
+        premises.push(lowerer.lower_predicate(predicate).map_err(|error| {
+            format!(
+                "tpt-logos `refine` on `{name}`: {error}\nPredicate: {}",
+                render(predicate)
+            )
+        })?);
+    }
+
+    let bounds = param_bounds(&params, &consts);
+
+    // Tier 1/2: the refinement set must have a model.
+    let mut consistency = SmtQuery::new(format!("refine:{name}:pre")).expect(Expect::Sat);
+    declare_params(&mut consistency, &params);
+    for (param, (low, high)) in &bounds {
+        consistency.assert(format!("(>= {param} {low})"));
+        consistency.assert(format!("(<= {param} {high})"));
+    }
+    for premise in &premises {
+        consistency.assert(premise.clone());
+    }
+    lowerer.apply_declarations(&mut consistency);
+
+    let options = tpt_logos_core::DischargeOptions::default();
+    let report = discharge_obligation(&consistency, &options)
+        .map_err(|error| format!("tpt-logos `refine` on `{name}`: {error}"))?;
+    if !report.passed() {
+        return Err(format!(
+            "tpt-logos `refine` on `{name}`: {}",
+            report.failure_message()
+        ));
+    }
+
+    // Postconditions: prove that the returned expression satisfies `ensures`.
+    if !postconditions.is_empty() {
+        prove_postconditions(
+            &name,
+            &block,
+            &params,
+            &consts,
+            &bounds,
+            &premises,
+            &postconditions,
+            &mut lowerer,
+        )?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_postconditions(
+    name: &str,
+    block: &Block,
+    params: &BTreeMap<String, Type>,
+    consts: &ConstResolver,
+    bounds: &BTreeMap<String, (i128, i128)>,
+    premises: &[String],
+    postconditions: &[Expr],
+    lowerer: &mut Lowerer<'_>,
+) -> Result<(), String> {
+    let body = tail_expression(block)?;
+
+    let mut body_paths = PathCollector::default();
+    body_paths.visit_expr(body);
+    validate_paths(&body_paths.paths, params, consts, false)?;
+
+    let body_term = lowerer.lower(body).map_err(|error| {
+        format!(
+            "tpt-logos `refine` on `{name}`: `ensures` needs an arithmetic tail expression, \
+             but the body could not be translated: {error}\nBody: {}",
+            render(body)
+        )
+    })?;
+
+    lowerer.bind("result", body_term.clone());
+    lowerer.bind("ret", body_term);
+
+    let mut governed = SmtQuery::new(format!("refine:{name}:ensures")).expect(Expect::Unsat);
+    declare_params(&mut governed, params);
+    for (param, (low, high)) in bounds {
+        governed.assert(format!("(>= {param} {low})"));
+        governed.assert(format!("(<= {param} {high})"));
+    }
+    for premise in premises {
+        governed.assert(premise.clone());
+    }
+    for postcondition in postconditions {
+        let lowered = lowerer.lower_predicate(postcondition).map_err(|error| {
+            format!(
+                "tpt-logos `refine` on `{name}`: invalid `ensures` clause: {error}\nClause: {}",
+                render(postcondition)
+            )
+        })?;
+        governed.assert(format!("(not {lowered})"));
+    }
+    lowerer.apply_declarations(&mut governed);
+
+    let report = discharge_obligation(&governed, &tpt_logos_core::DischargeOptions::default())
+        .map_err(|error| format!("tpt-logos `refine` on `{name}`: {error}"))?;
+    if !report.passed() {
+        return Err(format!(
+            "tpt-logos `refine` on `{name}`: `ensures` did not verify.\n{}",
+            report.failure_message()
+        ));
+    }
+    proof(
+        ProofStatus::Passed,
+        &format!("refine:{name}:ensures"),
+        "postcondition proved",
+    );
+    Ok(())
+}
+
+fn parse_function(item: &TokenStream) -> Result<(String, syn::Signature, Block), String> {
+    if let Ok(item) = syn::parse2::<ItemFn>(item.clone()) {
+        return Ok((item.sig.ident.to_string(), item.sig, *item.block));
+    }
+    if let Ok(item) = syn::parse2::<ImplItemFn>(item.clone()) {
+        return Ok((item.sig.ident.to_string(), item.sig, item.block));
+    }
+    Err("tpt-logos `refine` can only be applied to functions or inherent methods".into())
+}
+
+fn parse_predicates(attr: TokenStream) -> Result<Vec<Expr>, String> {
+    let parser = Punctuated::<Expr, Token![,]>::parse_terminated;
+    let exprs = parser
+        .parse2(attr)
+        .map_err(|error| format!("tpt-logos `refine` could not parse predicates: {error}"))?;
+    Ok(exprs.into_iter().collect())
+}
+
+/// `ensures(p1, p2)` (or `requires(...)`) unwraps into multiple predicates.
+fn unwrap_ensures(expr: &Expr) -> Option<Vec<Expr>> {
+    let Expr::Call(call) = expr else {
+        return None;
+    };
+    let Expr::Path(path) = call.func.as_ref() else {
+        return None;
+    };
+    let segment = path.path.segments.last()?;
+    let name = segment.ident.to_string();
+    if name != "ensures" && name != "post" {
+        return None;
+    }
+    Some(call.args.iter().cloned().collect())
+}
+
+fn collect_params(signature: &syn::Signature) -> BTreeMap<String, Type> {
+    let mut params = BTreeMap::new();
+    for input in &signature.inputs {
+        if let FnArg::Typed(typed) = input {
+            if let Pat::Ident(pat) = typed.pat.as_ref() {
+                params.insert(pat.ident.to_string(), (*typed.ty).clone());
+            }
+        }
+    }
+    params
+}
+
+fn declare_params(query: &mut SmtQuery, params: &BTreeMap<String, Type>) {
+    for (name, ty) in params {
+        if is_integer_type(ty) {
+            query.declare_int(name.clone());
+        }
+    }
+}
+
+/// Type-driven bounds make the proof model closer to Rust semantics.
+fn param_bounds(
+    params: &BTreeMap<String, Type>,
+    consts: &ConstResolver,
+) -> BTreeMap<String, (i128, i128)> {
+    let _ = consts;
+    let mut bounds = BTreeMap::new();
+    for (name, ty) in params {
+        let Type::Path(path) = ty else {
+            continue;
+        };
+        let Some(segment) = path.path.segments.last() else {
+            continue;
+        };
+        let bound = match segment.ident.to_string().as_str() {
+            "u8" => Some((0, u8::MAX as i128)),
+            "u16" => Some((0, u16::MAX as i128)),
+            "u32" => Some((0, u32::MAX as i128)),
+            "u64" => Some((0, u64::MAX as i128)),
+            "u128" => Some((0, u128::MAX as i128)),
+            "usize" => Some((0, usize::MAX as i128)),
+            "i8" => Some((i8::MIN as i128, i8::MAX as i128)),
+            "i16" => Some((i16::MIN as i128, i16::MAX as i128)),
+            "i32" => Some((i32::MIN as i128, i32::MAX as i128)),
+            "i64" => Some((i64::MIN as i128, i64::MAX as i128)),
+            "i128" => Some((i128::MIN, i128::MAX)),
+            "isize" => Some((isize::MIN as i128, isize::MAX as i128)),
+            _ => None,
+        };
+        if let Some(bound) = bound {
+            bounds.insert(name.clone(), bound);
+        }
+    }
+    bounds
+}
+
+fn tail_expression(block: &Block) -> Result<&Expr, String> {
+    match block.stmts.as_slice() {
+        [Stmt::Expr(expr, None)] => Ok(expr),
+        [Stmt::Expr(Expr::Return(ret), _)] => ret
+            .expr
+            .as_deref()
+            .ok_or_else(|| "`ensures` cannot verify a bare `return;`".to_string()),
+        _ => Err(
+            "tpt-logos `refine`: `ensures` verification requires a body consisting of a single \
+             tail expression or `return <expr>;`. Move logic into a helper and assert the \
+             postcondition there, or use Tier 3 `cargo logos verify`."
+                .to_string(),
+        ),
+    }
+}
+
+#[derive(Default)]
+struct PathCollector {
+    paths: Vec<Vec<String>>,
+}
+
+impl<'ast> Visit<'ast> for PathCollector {
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        if node.qself.is_none() {
+            let segments: Vec<String> = node
+                .path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect();
+            if !segments.is_empty() {
+                self.paths.push(segments);
+            }
+        }
+    }
+
+    // A call's function path is not a value; only its arguments matter.
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        for arg in &node.args {
+            self.visit_expr(arg);
+        }
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        self.visit_expr(&node.receiver);
+        for arg in &node.args {
+            self.visit_expr(arg);
+        }
+    }
+
+    fn visit_expr_field(&mut self, node: &'ast syn::ExprField) {
+        self.visit_expr(&node.base);
+    }
+}
+
+fn validate_paths(
+    paths: &[Vec<String>],
+    params: &BTreeMap<String, Type>,
+    consts: &ConstResolver,
+    allow_result: bool,
+) -> Result<(), String> {
+    for segments in paths {
+        if segments.len() == 1 {
+            let name = &segments[0];
+            if name == "self" || (allow_result && (name == "result" || name == "ret")) {
+                continue;
+            }
+            if let Some(ty) = params.get(name) {
+                if !is_integer_type(ty) {
+                    return Err(format!(
+                        "tpt-logos: refinement predicates may only mention integer parameters, \
+                         but `{name}` has a non-integer type. Give the predicate an integer \
+                         view (for example `{name}_len`) or move the proof to a helper."
+                    ));
+                }
+                continue;
+            }
+            if consts.resolve(name).is_some() {
+                continue;
+            }
+            return Err(format!(
+                "tpt-logos: `{name}` in a refinement predicate is neither a function parameter \
+                 nor a known constant. Declare it in `logos.consts` (NAME = value) or in the \
+                 `LOGOS_CONST_{name}` environment variable."
+            ));
+        }
+        if consts.resolve_path(segments).is_none() {
+            return Err(format!(
+                "tpt-logos: unknown qualified name `{}` in a refinement predicate; declare the \
+                 final segment in `logos.consts` or `LOGOS_CONST_*`.",
+                segments.join("::")
+            ));
+        }
+    }
+    Ok(())
+}

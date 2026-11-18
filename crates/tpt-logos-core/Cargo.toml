@@ -1,0 +1,19 @@
+[package]
+name = "tpt-logos-core"
+description = "Core verification traits and AST-level SMT engine for tpt-logos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+syn = { workspace = true }
+quote = { workspace = true }
+proc-macro2 = { workspace = true }
+
+[features]
+default = []
+eve-prune = []
