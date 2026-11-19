@@ -1,9 +1,12 @@
-//! `cargo logos` — Tier 3 exhaustive verification.
+//! `cargo logos` — Tier 3 exhaustive verification and adoption helpers.
 //!
-//! The subcommand runs `cargo check --workspace --all-targets` with caching and
+//! `verify` runs `cargo check --workspace --all-targets` with caching and
 //! oracle pruning disabled, collects the proof log written by the macros, and
 //! fails if any obligation was not proved. This is the only place where the full
 //! unguided pipeline runs; the local developer loop stays on Tier 1.
+//!
+//! `doctor` checks the local solver and configuration without building, and
+//! `init` scaffolds constants, capabilities, an example and CI into a crate.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -12,6 +15,9 @@ use std::process::Command;
 use clap::{Args, Parser, Subcommand};
 use tpt_logos_core::cache::{target_directory_for, QueryCache};
 use tpt_logos_core::proof::{clear, collect, summarise, ProofSummary};
+
+mod doctor;
+mod init;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -41,6 +47,10 @@ enum LogosCommand {
     Verify(VerifyArgs),
     /// Manage the query cache.
     Cache(CacheArgs),
+    /// Check the local Z3 install, configuration files and cache.
+    Doctor(doctor::DoctorArgs),
+    /// Scaffold tpt-logos configuration into an existing crate.
+    Init(init::InitArgs),
 }
 
 #[derive(Debug, Args)]
@@ -103,6 +113,8 @@ fn main() {
         CargoCommand::Logos { command } => match command {
             LogosCommand::Verify(args) => run_verify(args),
             LogosCommand::Cache(args) => run_cache(args),
+            LogosCommand::Doctor(args) => doctor::run(args),
+            LogosCommand::Init(args) => init::run(args),
         },
     };
     std::process::exit(code);

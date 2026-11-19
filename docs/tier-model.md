@@ -78,6 +78,10 @@ cached verdicts; debug only), `--z3-timeout-ms`, `--require-proofs`. Everything
 after `--` is forwarded to `cargo check`, for example
 `cargo logos verify -- --all-features`.
 
+Other subcommands: `cargo logos doctor` checks Z3, `logos.consts`, `logos.caps`,
+the cache and the annotation count without building; `cargo logos init`
+scaffolds constants, capabilities, an example and a CI workflow into a crate.
+
 ## Fail-closed rules
 
 | Situation | Result |

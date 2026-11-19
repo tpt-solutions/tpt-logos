@@ -41,5 +41,8 @@ jobs:
       - name: Build Tier 3 CLI
         run: cargo build -p cargo-logos
 
+      - name: Doctor
+        run: ./target/debug/cargo-logos doctor --strict
+
       - name: Exhaustive verification (Tier 3)
         run: ./target/debug/cargo-logos verify --clean --require-proofs

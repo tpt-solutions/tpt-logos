@@ -1,0 +1,94 @@
+name: tpt-logos verify
+description: Install Z3 and run fail-closed tpt-logos verification (Tier 3)
+author: TPT Solutions
+branding:
+  icon: check-circle
+  color: blue
+
+inputs:
+  args:
+    description: Arguments passed to `cargo logos verify`.
+    required: false
+    default: --clean --require-proofs
+  manifest-path:
+    description: Path to the Cargo.toml to verify. Defaults to Cargo's discovery.
+    required: false
+    default: ""
+  working-directory:
+    description: Directory to run the verification from.
+    required: false
+    default: .
+  install-z3:
+    description: Install Z3 when it is not already on PATH.
+    required: false
+    default: "true"
+  z3-path:
+    description: Explicit Z3 executable. When set, installation is skipped.
+    required: false
+    default: ""
+  cargo-logos-args:
+    description: Extra arguments passed to `cargo install`.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Install Z3 (Linux)
+      if: ${{ inputs.install-z3 == 'true' && inputs.z3-path == '' && runner.os == 'Linux' }}
+      shell: bash
+      run: |
+        if command -v z3 >/dev/null 2>&1; then
+          z3 -version
+          exit 0
+        fi
+        sudo apt-get update
+        sudo apt-get install -y z3
+        z3 -version
+
+    - name: Install Z3 (macOS)
+      if: ${{ inputs.install-z3 == 'true' && inputs.z3-path == '' && runner.os == 'macOS' }}
+      shell: bash
+      run: |
+        if command -v z3 >/dev/null 2>&1; then
+          z3 -version
+          exit 0
+        fi
+        brew install z3
+        z3 -version
+
+    - name: Install Z3 (Windows)
+      if: ${{ inputs.install-z3 == 'true' && inputs.z3-path == '' && runner.os == 'Windows' }}
+      shell: bash
+      # Chocolatey is preinstalled on GitHub-hosted Windows runners. If the
+      # package is unavailable, `cargo logos doctor` reports the missing solver
+      # and tells the user to pass `z3-path`.
+      continue-on-error: true
+      run: choco install z3 --yes --no-progress
+
+    - name: Install cargo-logos
+      shell: bash
+      env:
+        CARGO_INSTALL_ARGS: ${{ inputs.cargo-logos-args }}
+      run: |
+        cargo install --path "$GITHUB_ACTION_PATH/crates/cargo-logos" \
+          --locked --force --debug $CARGO_INSTALL_ARGS
+
+    - name: Verify
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        INPUT_ARGS: ${{ inputs.args }}
+        INPUT_MANIFEST: ${{ inputs.manifest-path }}
+        INPUT_Z3_PATH: ${{ inputs.z3-path }}
+      run: |
+        if [ -n "$INPUT_Z3_PATH" ]; then
+          export LOGOS_Z3_PATH="$INPUT_Z3_PATH"
+        fi
+        if [ -n "$INPUT_MANIFEST" ]; then
+          cargo logos doctor --manifest-path "$INPUT_MANIFEST"
+          cargo logos verify --manifest-path "$INPUT_MANIFEST" $INPUT_ARGS
+        else
+          cargo logos doctor
+          cargo logos verify $INPUT_ARGS
+        fi

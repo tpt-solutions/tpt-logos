@@ -3,6 +3,10 @@
 Everything in tpt-logos is fail-closed. A failed proof is a failed build; there
 is no silent fallback. The messages below tell you which component stopped.
 
+Start with `cargo logos doctor`: it checks the solver, `logos.consts`,
+`logos.caps`, the cache and whether the crate has any annotations, without
+building.
+
 ## “could not run Z3 at `z3`”
 
 Z3 is not installed or not visible to the compiler. Install it:

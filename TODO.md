@@ -56,6 +56,18 @@ License: MIT OR Apache-2.0 · Copyright TPT Solutions
       shape analysis, call-site precondition checks, host-width `usize`/`isize`
       bounds, rebuild tracking for `logos.consts` / `logos.caps` / env changes
 
+## Adoption accelerators
+- [x] `cargo logos doctor` (Z3, `logos.consts`, `logos.caps`, cache,
+      annotations, environment)
+- [x] `cargo logos init` (constants, capabilities, example, CI workflow,
+      dependency insertion)
+- [x] reusable composite GitHub Action (`action.yml`) and `docs/ci.md`
+- [x] `cargo-generate` template (`template/`)
+- [x] example gallery (`bounds`, `capabilities`, `algebra`, `matrix`, `slices`)
+      and `docs/examples.md`
+- [x] adoption, migration and comparison guide (`docs/adoption.md`)
+- [x] CLI integration tests for `init` and `doctor` (`crates/cargo-logos/tests/cli.rs`)
+
 ## Release
 - [x] cargo publish dry-run for all crates
 - [x] Tag v0.1.0
@@ -69,7 +81,7 @@ License: MIT OR Apache-2.0 · Copyright TPT Solutions
   `--config 'patch.crates-io.<dep>.path="crates/<dep>"'`.
 - Publish order: `tpt-logos-core` → `tpt-logos-rewrite` → `tpt-logos-macros` →
   `tpt-logos` → `cargo-logos`. See `docs/release.md` and `scripts/publish.sh`.
-- Release gate: `cargo logos verify --clean --require-proofs` (16 proof records
+- Release gate: `cargo logos verify --clean --require-proofs` (39 proof records
   across all targets, 0 cached, 0 failed). Repeated labels are the same
   obligation re-expanded for the test and example targets; the range check adds
   one `refine:<fn>:range` record per `ensures` function. Proof records are

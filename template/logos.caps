@@ -1,0 +1,5 @@
+# tpt-logos capability policy for #[prove_archon(cap = "...")].
+# Syntax: NAME = RIGHT[,RIGHT]
+# Unknown capabilities are denied (fail-closed).
+AUDIT = READ
+WRITE_AUDIT = READ,WRITE

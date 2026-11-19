@@ -82,6 +82,34 @@ root, `LOGOS_CONST_*` environment variables, or the built-in integer limits
 MAX_DIM = 1024
 ```
 
+## Adopting tpt-logos
+
+New crate:
+
+```sh
+cargo generate --git https://github.com/tpt-solutions/tpt-logos template
+```
+
+Existing crate:
+
+```sh
+cargo install cargo-logos
+cargo logos init       # logos.consts, logos.caps, an example and a CI workflow
+cargo logos doctor     # check Z3, configuration, cache and annotations
+cargo logos verify --clean --require-proofs
+```
+
+`init` is additive and idempotent; it never overwrites files unless `--force` is
+passed. `doctor` is read-only and exits nonzero when Z3 or the configuration
+cannot support verification.
+
+> Until the crates are published, install the CLI from a checkout with
+> `cargo install --path crates/cargo-logos`.
+
+- [Adoption and migration guide](docs/adoption.md)
+- [CI with the reusable action](docs/ci.md)
+- [Example gallery](docs/examples.md)
+
 ## Tiers
 
 | Tier | Command | Behaviour |
@@ -100,7 +128,7 @@ See [`docs/tier-model.md`](docs/tier-model.md) for details.
 | `tpt-logos-macros` | `#[refine]`, `#[prove_archon]`, `#[rewrite]`. |
 | `tpt-logos-rewrite` | Math language, bounded equality-saturation runner, Rust-expression lowering. |
 | `tpt-logos` | Facade: prelude, re-exports, `eve-prune` feature, proof-marker `assert_eq!`. |
-| `cargo-logos` | Tier 3 CLI (`cargo logos verify`, `cargo logos cache clean`). |
+| `cargo-logos` | Tier 3 CLI: `cargo logos verify`, `doctor`, `init`, `cache clean`. |
 
 ## Environment variables
 

@@ -1,0 +1,7 @@
+# tpt-logos integer constants.
+# Syntax: NAME = <decimal | 0x hex | signed integer>
+# Lines starting with # or // are comments.
+#
+# These names are usable in #[refine(...)] predicates. They can also be set per
+# build with LOGOS_CONST_<NAME> environment variables.
+MAX_DIM = 1024
