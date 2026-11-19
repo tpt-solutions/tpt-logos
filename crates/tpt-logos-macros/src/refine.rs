@@ -6,9 +6,10 @@
 
 use std::collections::BTreeMap;
 
-use proc_macro2::TokenStream;
+use proc_macro2::{Span, TokenStream};
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{Block, Expr, FnArg, ImplItemFn, ItemFn, Pat, Stmt, Token, Type};
 
@@ -16,22 +17,25 @@ use tpt_logos_core::engine::predicate::Lowerer;
 use tpt_logos_core::engine::smt::{Expect, SmtQuery, Sort};
 use tpt_logos_core::ConstResolver;
 
-use crate::common::{discharge_obligation, fail_tokens, is_integer_type, render};
+use crate::common::{discharge_obligation, fail_tokens, is_integer_type, render, stream_span};
 
 pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     match expand_inner(attr, &item) {
         Ok(()) => item,
-        Err(message) => fail_tokens(message, item),
+        Err(error) => fail_tokens(error, item),
     }
 }
 
-fn expand_inner(attr: TokenStream, item: &TokenStream) -> Result<(), String> {
+fn expand_inner(attr: TokenStream, item: &TokenStream) -> Result<(), syn::Error> {
     let (name, signature, block) = parse_function(item)?;
 
-    let exprs = parse_predicates(attr)?;
+    let exprs = parse_predicates(attr.clone())?;
     if exprs.is_empty() {
-        return Err(format!(
-            "tpt-logos `refine` on `{name}`: expected at least one predicate, e.g. #[refine(len > 0)]"
+        return Err(syn::Error::new(
+            stream_span(&attr),
+            format!(
+                "tpt-logos `refine` on `{name}`: expected at least one predicate, e.g. #[refine(len > 0)]"
+            ),
         ));
     }
 
@@ -54,23 +58,39 @@ fn expand_inner(attr: TokenStream, item: &TokenStream) -> Result<(), String> {
     for predicate in &preconditions {
         pre_paths.visit_expr(predicate);
     }
-    validate_paths(&pre_paths.paths, &params, &consts, false)?;
+    validate_paths(&pre_paths.paths, &params, &consts, false).map_err(|error| {
+        syn::Error::new(
+            error.span(),
+            format!("tpt-logos `refine` on `{name}`: {error}"),
+        )
+    })?;
 
     let mut lowerer = Lowerer::new(&consts);
     let mut premises = Vec::new();
     for predicate in &preconditions {
         premises.push(lowerer.lower_predicate(predicate).map_err(|error| {
-            format!(
-                "tpt-logos `refine` on `{name}`: {error}\nPredicate: {}",
-                render(predicate)
+            syn::Error::new(
+                error.span,
+                format!(
+                    "tpt-logos `refine` on `{name}`: {error}\nPredicate: {}",
+                    render(predicate)
+                ),
             )
         })?);
     }
 
-    let bounds = param_bounds(&params)
-        .map_err(|error| format!("tpt-logos `refine` on `{name}`: {error}"))?;
-    let ret_bounds = return_type_bounds(&signature)
-        .map_err(|error| format!("tpt-logos `refine` on `{name}`: {error}"))?;
+    let bounds = param_bounds(&params).map_err(|error| {
+        syn::Error::new(
+            error.span(),
+            format!("tpt-logos `refine` on `{name}`: {error}"),
+        )
+    })?;
+    let ret_bounds = return_type_bounds(&signature).map_err(|error| {
+        syn::Error::new(
+            error.span(),
+            format!("tpt-logos `refine` on `{name}`: {error}"),
+        )
+    })?;
 
     // Tier 1/2: the refinement set must have a model.
     let mut consistency = SmtQuery::new(format!("refine:{name}:pre")).expect(Expect::Sat);
@@ -85,12 +105,20 @@ fn expand_inner(attr: TokenStream, item: &TokenStream) -> Result<(), String> {
     lowerer.apply_declarations(&mut consistency);
 
     let options = tpt_logos_core::DischargeOptions::default();
-    let report = discharge_obligation(&consistency, &options)
-        .map_err(|error| format!("tpt-logos `refine` on `{name}`: {error}"))?;
+    let anchor = preconditions
+        .first()
+        .map(|expr| expr.span())
+        .unwrap_or_else(Span::call_site);
+    let report = discharge_obligation(&consistency, &options).map_err(|error| {
+        syn::Error::new(anchor, format!("tpt-logos `refine` on `{name}`: {error}"))
+    })?;
     if !report.passed() {
-        return Err(format!(
-            "tpt-logos `refine` on `{name}`: {}",
-            report.failure_message()
+        return Err(syn::Error::new(
+            anchor,
+            format!(
+                "tpt-logos `refine` on `{name}`: {}",
+                report.failure_message()
+            ),
         ));
     }
 
@@ -123,8 +151,18 @@ fn prove_postconditions(
     premises: &[String],
     postconditions: &[Expr],
     lowerer: &mut Lowerer<'_>,
-) -> Result<(), String> {
-    let body = tail_expression(block)?;
+) -> Result<(), syn::Error> {
+    let body = tail_expression(block).map_err(|error| {
+        syn::Error::new(
+            error.span(),
+            format!("tpt-logos `refine` on `{name}`: {error}"),
+        )
+    })?;
+    let body_span = body.span();
+    let post_anchor = postconditions
+        .first()
+        .map(|expr| expr.span())
+        .unwrap_or_else(Span::call_site);
 
     // `ensures` clauses get the same fail-closed name resolution as
     // preconditions. `result`/`ret` are bound to the body below.
@@ -132,17 +170,30 @@ fn prove_postconditions(
     for postcondition in postconditions {
         post_paths.visit_expr(postcondition);
     }
-    validate_paths(&post_paths.paths, params, consts, true)?;
+    validate_paths(&post_paths.paths, params, consts, true).map_err(|error| {
+        syn::Error::new(
+            error.span(),
+            format!("tpt-logos `refine` on `{name}`: {error}"),
+        )
+    })?;
 
     let mut body_paths = PathCollector::default();
     body_paths.visit_expr(body);
-    validate_paths(&body_paths.paths, params, consts, false)?;
+    validate_paths(&body_paths.paths, params, consts, false).map_err(|error| {
+        syn::Error::new(
+            error.span(),
+            format!("tpt-logos `refine` on `{name}`: {error}"),
+        )
+    })?;
 
     let body_term = lowerer.lower(body).map_err(|error| {
-        format!(
-            "tpt-logos `refine` on `{name}`: `ensures` needs an arithmetic tail expression, \
-             but the body could not be translated: {error}\nBody: {}",
-            render(body)
+        syn::Error::new(
+            error.span,
+            format!(
+                "tpt-logos `refine` on `{name}`: `ensures` needs an arithmetic tail expression, \
+                 but the body could not be translated: {error}\nBody: {}",
+                render(body)
+            ),
         )
     })?;
 
@@ -151,10 +202,13 @@ fn prove_postconditions(
     // query. This is what catches `x + 1` at `i64::MAX`.
     if let Some((min, max)) = ret_bounds {
         if body_term.sort != Sort::Int {
-            return Err(format!(
-                "tpt-logos `refine` on `{name}`: the function returns an integer type, but the \
-                 tail expression is not arithmetic, so its range cannot be checked.\nBody: {}",
-                render(body)
+            return Err(syn::Error::new(
+                body_span,
+                format!(
+                    "tpt-logos `refine` on `{name}`: the function returns an integer type, but the \
+                     tail expression is not arithmetic, so its range cannot be checked.\nBody: {}",
+                    render(body)
+                ),
             ));
         }
         let mut range = SmtQuery::new(format!("refine:{name}:range")).expect(Expect::Unsat);
@@ -173,13 +227,21 @@ fn prove_postconditions(
         lowerer.apply_declarations(&mut range);
 
         let report = discharge_obligation(&range, &tpt_logos_core::DischargeOptions::default())
-            .map_err(|error| format!("tpt-logos `refine` on `{name}`: {error}"))?;
+            .map_err(|error| {
+                syn::Error::new(
+                    body_span,
+                    format!("tpt-logos `refine` on `{name}`: {error}"),
+                )
+            })?;
         if !report.passed() {
-            return Err(format!(
-                "tpt-logos `refine` on `{name}`: the returned expression is not provably within \
-                 the return type's range [{min}, {max}]. Add a precondition that rules out \
-                 overflow, or use checked/saturating arithmetic.\nBody: {}",
-                render(body)
+            return Err(syn::Error::new(
+                body_span,
+                format!(
+                    "tpt-logos `refine` on `{name}`: the returned expression is not provably within \
+                     the return type's range [{min}, {max}]. Add a precondition that rules out \
+                     overflow, or use checked/saturating arithmetic.\nBody: {}",
+                    render(body)
+                ),
             ));
         }
     }
@@ -203,9 +265,12 @@ fn prove_postconditions(
     }
     for postcondition in postconditions {
         let lowered = lowerer.lower_predicate(postcondition).map_err(|error| {
-            format!(
-                "tpt-logos `refine` on `{name}`: invalid `ensures` clause: {error}\nClause: {}",
-                render(postcondition)
+            syn::Error::new(
+                error.span,
+                format!(
+                    "tpt-logos `refine` on `{name}`: invalid `ensures` clause: {error}\nClause: {}",
+                    render(postcondition)
+                ),
             )
         })?;
         governed.assert(format!("(not {lowered})"));
@@ -213,31 +278,45 @@ fn prove_postconditions(
     lowerer.apply_declarations(&mut governed);
 
     let report = discharge_obligation(&governed, &tpt_logos_core::DischargeOptions::default())
-        .map_err(|error| format!("tpt-logos `refine` on `{name}`: {error}"))?;
+        .map_err(|error| {
+            syn::Error::new(
+                post_anchor,
+                format!("tpt-logos `refine` on `{name}`: {error}"),
+            )
+        })?;
     if !report.passed() {
-        return Err(format!(
-            "tpt-logos `refine` on `{name}`: `ensures` did not verify.\n{}",
-            report.failure_message()
+        return Err(syn::Error::new(
+            post_anchor,
+            format!(
+                "tpt-logos `refine` on `{name}`: `ensures` did not verify.\n{}",
+                report.failure_message()
+            ),
         ));
     }
     Ok(())
 }
 
-fn parse_function(item: &TokenStream) -> Result<(String, syn::Signature, Block), String> {
+fn parse_function(item: &TokenStream) -> Result<(String, syn::Signature, Block), syn::Error> {
     if let Ok(item) = syn::parse2::<ItemFn>(item.clone()) {
         return Ok((item.sig.ident.to_string(), item.sig, *item.block));
     }
     if let Ok(item) = syn::parse2::<ImplItemFn>(item.clone()) {
         return Ok((item.sig.ident.to_string(), item.sig, item.block));
     }
-    Err("tpt-logos `refine` can only be applied to functions or inherent methods".into())
+    Err(syn::Error::new(
+        stream_span(item),
+        "tpt-logos `refine` can only be applied to functions or inherent methods",
+    ))
 }
 
-fn parse_predicates(attr: TokenStream) -> Result<Vec<Expr>, String> {
+fn parse_predicates(attr: TokenStream) -> Result<Vec<Expr>, syn::Error> {
     let parser = Punctuated::<Expr, Token![,]>::parse_terminated;
-    let exprs = parser
-        .parse2(attr)
-        .map_err(|error| format!("tpt-logos `refine` could not parse predicates: {error}"))?;
+    let exprs = parser.parse2(attr).map_err(|error| {
+        syn::Error::new(
+            error.span(),
+            format!("tpt-logos `refine` could not parse predicates: {error}"),
+        )
+    })?;
     Ok(exprs.into_iter().collect())
 }
 
@@ -278,7 +357,9 @@ fn declare_params(query: &mut SmtQuery, params: &BTreeMap<String, Type>) {
 }
 
 /// Type-driven bounds make the proof model closer to Rust semantics.
-fn param_bounds(params: &BTreeMap<String, Type>) -> Result<BTreeMap<String, (i128, i128)>, String> {
+fn param_bounds(
+    params: &BTreeMap<String, Type>,
+) -> Result<BTreeMap<String, (i128, i128)>, syn::Error> {
     let mut bounds = BTreeMap::new();
     for (name, ty) in params {
         if let Some(bound) = integer_type_bounds(ty, &format!("parameter `{name}`"))? {
@@ -289,7 +370,7 @@ fn param_bounds(params: &BTreeMap<String, Type>) -> Result<BTreeMap<String, (i12
 }
 
 /// The range of the declared return type, when it is an integer.
-fn return_type_bounds(signature: &syn::Signature) -> Result<Option<(i128, i128)>, String> {
+fn return_type_bounds(signature: &syn::Signature) -> Result<Option<(i128, i128)>, syn::Error> {
     match &signature.output {
         syn::ReturnType::Default => Ok(None),
         syn::ReturnType::Type(_, ty) => integer_type_bounds(ty, "return type"),
@@ -301,7 +382,7 @@ fn return_type_bounds(signature: &syn::Signature) -> Result<Option<(i128, i128)>
 /// `u128` is rejected explicitly: `u128::MAX as i128` is `-1`, which would
 /// produce a contradictory `[0, -1]` range and either reject every obligation
 /// or (worse) hide the problem in a later query.
-fn integer_type_bounds(ty: &Type, context: &str) -> Result<Option<(i128, i128)>, String> {
+fn integer_type_bounds(ty: &Type, context: &str) -> Result<Option<(i128, i128)>, syn::Error> {
     let Type::Path(path) = ty else {
         return Ok(None);
     };
@@ -314,10 +395,13 @@ fn integer_type_bounds(ty: &Type, context: &str) -> Result<Option<(i128, i128)>,
         "u32" => Some((0, u32::MAX as i128)),
         "u64" => Some((0, u64::MAX as i128)),
         "u128" => {
-            return Err(format!(
-                "{context} uses `u128`, which is not supported by the current integer model: \
-                 u128::MAX does not fit in the engine's bound representation. Use `u64` or \
-                 `i128`, or move the proof behind a helper that takes a bounded integer."
+            return Err(syn::Error::new(
+                ty.span(),
+                format!(
+                    "{context} uses `u128`, which is not supported by the current integer model: \
+                     u128::MAX does not fit in the engine's bound representation. Use `u64` or \
+                     `i128`, or move the proof behind a helper that takes a bounded integer."
+                ),
             ))
         }
         "usize" => Some((0, usize::MAX as i128)),
@@ -332,25 +416,24 @@ fn integer_type_bounds(ty: &Type, context: &str) -> Result<Option<(i128, i128)>,
     Ok(bounds)
 }
 
-fn tail_expression(block: &Block) -> Result<&Expr, String> {
+fn tail_expression(block: &Block) -> Result<&Expr, syn::Error> {
     match block.stmts.as_slice() {
         [Stmt::Expr(expr, None)] => Ok(expr),
-        [Stmt::Expr(Expr::Return(ret), _)] => ret
-            .expr
-            .as_deref()
-            .ok_or_else(|| "`ensures` cannot verify a bare `return;`".to_string()),
-        _ => Err(
-            "tpt-logos `refine`: `ensures` verification requires a body consisting of a single \
+        [Stmt::Expr(Expr::Return(ret), _)] => ret.expr.as_deref().ok_or_else(|| {
+            syn::Error::new(block.span(), "`ensures` cannot verify a bare `return;`")
+        }),
+        _ => Err(syn::Error::new(
+            block.span(),
+            "`ensures` verification requires a body consisting of a single \
              tail expression or `return <expr>;`. Move logic into a helper and assert the \
-             postcondition there, or use Tier 3 `cargo logos verify`."
-                .to_string(),
-        ),
+             postcondition there, or use Tier 3 `cargo logos verify`.",
+        )),
     }
 }
 
 #[derive(Default)]
 struct PathCollector {
-    paths: Vec<Vec<String>>,
+    paths: Vec<(Vec<String>, Span)>,
 }
 
 impl<'ast> Visit<'ast> for PathCollector {
@@ -363,7 +446,7 @@ impl<'ast> Visit<'ast> for PathCollector {
                 .map(|segment| segment.ident.to_string())
                 .collect();
             if !segments.is_empty() {
-                self.paths.push(segments);
+                self.paths.push((segments, node.span()));
             }
         }
     }
@@ -388,12 +471,12 @@ impl<'ast> Visit<'ast> for PathCollector {
 }
 
 fn validate_paths(
-    paths: &[Vec<String>],
+    paths: &[(Vec<String>, Span)],
     params: &BTreeMap<String, Type>,
     consts: &ConstResolver,
     allow_result: bool,
-) -> Result<(), String> {
-    for segments in paths {
+) -> Result<(), syn::Error> {
+    for (segments, span) in paths {
         if segments.len() == 1 {
             let name = &segments[0];
             if name == "self" || (allow_result && (name == "result" || name == "ret")) {
@@ -401,10 +484,13 @@ fn validate_paths(
             }
             if let Some(ty) = params.get(name) {
                 if !is_integer_type(ty) {
-                    return Err(format!(
-                        "tpt-logos: refinement predicates may only mention integer parameters, \
-                         but `{name}` has a non-integer type. Give the predicate an integer \
-                         view (for example `{name}_len`) or move the proof to a helper."
+                    return Err(syn::Error::new(
+                        *span,
+                        format!(
+                            "refinement predicates may only mention integer parameters, \
+                             but `{name}` has a non-integer type. Give the predicate an integer \
+                             view (for example `{name}_len`) or move the proof to a helper."
+                        ),
                     ));
                 }
                 continue;
@@ -412,17 +498,23 @@ fn validate_paths(
             if consts.resolve(name).is_some() {
                 continue;
             }
-            return Err(format!(
-                "tpt-logos: `{name}` in a refinement predicate is neither a function parameter \
-                 nor a known constant. Declare it in `logos.consts` (NAME = value) or in the \
-                 `LOGOS_CONST_{name}` environment variable."
+            return Err(syn::Error::new(
+                *span,
+                format!(
+                    "`{name}` in a refinement predicate is neither a function parameter \
+                     nor a known constant. Declare it in `logos.consts` (NAME = value) or in the \
+                     `LOGOS_CONST_{name}` environment variable."
+                ),
             ));
         }
         if consts.resolve_primitive(segments).is_none() {
-            return Err(format!(
-                "tpt-logos: unknown qualified name `{}` in a refinement predicate; declare the \
-                 final segment in `logos.consts` or `LOGOS_CONST_*`.",
-                segments.join("::")
+            return Err(syn::Error::new(
+                *span,
+                format!(
+                    "unknown qualified name `{}` in a refinement predicate; declare the \
+                     final segment in `logos.consts` or `LOGOS_CONST_*`.",
+                    segments.join("::")
+                ),
             ));
         }
     }
@@ -442,7 +534,7 @@ mod tests {
             }
         );
         let params = collect_params(&item.sig);
-        let error = param_bounds(&params).unwrap_err();
+        let error = param_bounds(&params).unwrap_err().to_string();
         assert!(error.contains("u128"), "{error}");
     }
 
@@ -470,7 +562,7 @@ mod tests {
                 x as u128
             }
         );
-        let error = return_type_bounds(&item.sig).unwrap_err();
+        let error = return_type_bounds(&item.sig).unwrap_err().to_string();
         assert!(error.contains("u128"), "{error}");
     }
 }

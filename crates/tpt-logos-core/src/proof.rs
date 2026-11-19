@@ -40,6 +40,18 @@ pub fn process_log_path(base: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// The directory that contains a log file.
+///
+/// `Path::parent` returns `Some("")` for a bare file name such as
+/// `logos-proofs.log`. That empty path is not a usable directory, so such
+/// bases resolve to the current directory instead.
+fn log_parent(base: &Path) -> &Path {
+    match base.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
 /// Append a proof record if logging is enabled. Errors are ignored: logging
 /// must never influence whether verification succeeds or fails.
 pub fn record(status: ProofStatus, label: &str, detail: &str) {
@@ -50,6 +62,7 @@ pub fn record(status: ProofStatus, label: &str, detail: &str) {
         return;
     }
     let path = process_log_path(Path::new(&base));
+    let _ = std::fs::create_dir_all(log_parent(&path));
     let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -68,7 +81,8 @@ pub fn log_files(base: &Path) -> Vec<PathBuf> {
     if base.is_file() {
         files.push(base.to_path_buf());
     }
-    let (Some(parent), Some(name)) = (base.parent(), base.file_name()) else {
+    let parent = log_parent(base);
+    let Some(name) = base.file_name() else {
         return files;
     };
     let prefix = format!("{}.", name.to_string_lossy());
@@ -175,6 +189,15 @@ mod tests {
                 .unwrap()
                 .subsec_nanos()
         ))
+    }
+
+    #[test]
+    fn bare_log_filenames_use_the_current_directory() {
+        assert_eq!(log_parent(Path::new("proof.log")), Path::new("."));
+        assert_eq!(
+            log_parent(Path::new("target").join("proof.log").as_path()),
+            Path::new("target")
+        );
     }
 
     #[test]

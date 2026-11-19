@@ -28,7 +28,9 @@ The obligation is too large for the budget. Options, in order:
 3. Enable Tier 2 with an oracle that can prune irrelevant assertions.
 4. Split the function so each helper has a smaller contract.
 
-`unknown` is treated exactly like a timeout: the build stops.
+The timeout passed to Z3 is soft; if the solver ignores it, the wrapper kills
+the process 1 second later and reports the same fail-closed error. `unknown` is
+treated exactly like a timeout: the build stops.
 
 ## “refinement predicates are contradictory”
 
@@ -47,8 +49,10 @@ The negated postcondition is satisfiable, so the property does not hold for ever
 input. The error includes a Z3 model when one is available.
 
 Remember that integer parameters are modelled as unbounded SMT `Int`s with their
-Rust type bounds; arithmetic overflow is **not** modelled. Use `checked_*` methods
-and explicit bounds when overflow matters.
+Rust type bounds. The tail expression's result is checked against the declared
+return type before `ensures` is proved, so `result > x` for `x + 1` requires
+`x < i64::MAX`. Intermediate overflows inside a larger expression are **not**
+modelled yet; use `checked_*` methods and explicit bounds when they matter.
 
 `ensures` currently requires a body that is a single tail expression or
 `return <expr>;`. Move complex bodies into a helper and annotate that helper.
@@ -84,8 +88,11 @@ identities, min/max, and matrix analogues).
 - Clear it: `cargo logos cache clean`.
 - Disable it: `LOGOS_NO_CACHE=1`.
 - Cache entries include the engine version and `z3 -version`, so upgrades
-  invalidate them automatically.
-- Tier 3 never reads the cache.
+  invalidate them automatically. Checking the version costs one `z3 -version`
+  probe per compiler process, not one per obligation.
+- Tier 3 never reads the cache unless `--keep-cache` is passed.
+- `--clean` removes build artifacts but not the query cache; combine it with
+  `--keep-cache` to re-expand macros while reusing verdicts.
 
 ## Verifying that proofs actually ran
 
@@ -95,10 +102,12 @@ Run:
 cargo logos verify
 ```
 
-The proof log at `target/logos-proofs.log` lists every obligation with
+The proof log at `<target>/logos-proofs.log` lists every obligation with
 `PASS`/`CACHE`/`FAIL`/`SKIP` (each process writes a sibling
-`logos-proofs.log.<pid>.log`; the CLI aggregates them). Use `--require-proofs`
-to fail when a project has no annotations at all.
+`logos-proofs.log.<pid>.log`; the CLI aggregates them). The CLI passes an
+absolute path, so compiler processes with a different working directory still
+write where the summary reads. Use `--require-proofs` to fail when a project has
+no annotations at all.
 
 ## Wasm / cross-compilation
 

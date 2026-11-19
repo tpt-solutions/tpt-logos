@@ -107,7 +107,7 @@ See [`docs/tier-model.md`](docs/tier-model.md) for details.
 | Variable | Purpose |
 | --- | --- |
 | `LOGOS_Z3_PATH` | Explicit Z3 executable. |
-| `LOGOS_Z3_TIMEOUT_MS` | Per-query timeout (default `5000`). |
+| `LOGOS_Z3_TIMEOUT_MS` | Soft per-query timeout (default `5000`); the solver process is killed 1s after it expires. |
 | `LOGOS_NO_CACHE` | Disable the query cache (`1`/`true`). |
 | `LOGOS_CACHE` | Set to `0` to disable the cache. |
 | `LOGOS_CONST_<NAME>` | Define a predicate constant. |

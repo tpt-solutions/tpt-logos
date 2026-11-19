@@ -5,7 +5,7 @@ All variables are read at macro-expansion time (compile time) unless noted.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `LOGOS_Z3_PATH` | `z3` (`z3.exe` on Windows) from `PATH` | Z3 executable. |
-| `LOGOS_Z3_TIMEOUT_MS` | `5000` | Per-obligation timeout passed to Z3 as `-t:<ms>` and used for fail-closed diagnostics. |
+| `LOGOS_Z3_TIMEOUT_MS` | `5000` | Soft per-obligation timeout passed to Z3 as `-t:<ms>`; the process is killed 1s after it expires. |
 | `LOGOS_NO_CACHE` | unset | `1`/`true`/`yes`/`on` disables cache reads and writes. |
 | `LOGOS_CACHE` | unset | `0`/`false`/`no`/`off` disables the cache (same effect as `LOGOS_NO_CACHE`). |
 | `LOGOS_CONST_<NAME>` | unset | Defines a predicate constant, e.g. `LOGOS_CONST_MAX_DIM=1024`. Takes precedence over `logos.consts`. |

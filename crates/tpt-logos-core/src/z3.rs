@@ -5,11 +5,25 @@
 //! line. There is no long-lived solver process and no FFI: the wrapper is easy
 //! to audit and cannot leak memory into the compiler.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Grace period after the soft timeout before the child process is killed.
+const HARD_KILL_GRACE: Duration = Duration::from_secs(1);
+
+/// Poll interval for the process watchdog. Small enough to keep the kill close
+/// to the deadline, large enough not to spin.
+const WATCHDOG_POLL: Duration = Duration::from_millis(5);
+
+/// Successful `z3 -version` results, keyed by executable path. A compiler
+/// process expands many macros; probing once per process turns N subprocess
+/// spawns into one.
+static PROBED_VERSIONS: OnceLock<Mutex<BTreeMap<PathBuf, String>>> = OnceLock::new();
 
 /// The solver's verdict.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,14 +69,15 @@ pub struct Z3Config {
     /// Path to the `z3` executable.
     pub path: PathBuf,
     /// Per-query timeout passed to Z3 as `-t:<ms>` (Z3 interprets this in
-    /// milliseconds). This is a *soft* timeout: it aborts the current query but
-    /// does not terminate a stuck process. A hard process watchdog is not
-    /// implemented yet.
+    /// milliseconds). A watchdog also kills the process if it is still running
+    /// after `timeout + 1s`, so a stuck solver cannot hang the build.
     pub timeout: Duration,
 }
 
 impl Z3Config {
-    /// Discover `z3` from `LOGOS_Z3_PATH` or `PATH`.
+    /// Resolve `z3` from `LOGOS_Z3_PATH` or `PATH` and read the timeout. This
+    /// does *not* start a solver process; call [`Z3Config::validated_version`]
+    /// before relying on the binary.
     pub fn discover() -> Result<Self, Z3Error> {
         let timeout = std::env::var("LOGOS_Z3_TIMEOUT_MS")
             .ok()
@@ -76,9 +91,7 @@ impl Z3Config {
             _ => PathBuf::from(if cfg!(windows) { "z3.exe" } else { "z3" }),
         };
 
-        let config = Self { path, timeout };
-        config.probe()?;
-        Ok(config)
+        Ok(Self { path, timeout })
     }
 
     /// Verify that the configured binary exists and responds to `-version`.
@@ -98,6 +111,27 @@ impl Z3Config {
             });
         }
         let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok(version)
+    }
+
+    /// Probe at most once per process for this executable path. Successful
+    /// versions are memoized; failures are not, so a fixed installation is
+    /// picked up without restarting the compiler.
+    pub fn validated_version(&self) -> Result<String, Z3Error> {
+        let cache = PROBED_VERSIONS.get_or_init(|| Mutex::new(BTreeMap::new()));
+        {
+            let cache = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(version) = cache.get(&self.path) {
+                return Ok(version.clone());
+            }
+        }
+        let version = self.probe()?;
+        let mut cache = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.insert(self.path.clone(), version.clone());
         Ok(version)
     }
 }
@@ -158,6 +192,11 @@ impl std::fmt::Display for Z3Error {
 impl std::error::Error for Z3Error {}
 
 /// Run a complete SMT-LIB script and return the parsed verdict.
+///
+/// Z3's `:timeout`/`-t` is only advisory: a solver stuck inside a C call may
+/// ignore it. The watchdog kills the child after `config.timeout + 1s`, so a
+/// pathological query becomes a fail-closed `Timeout` error instead of a hung
+/// compiler.
 pub fn run_script(config: &Z3Config, script: &str) -> Result<SolverOutput, Z3Error> {
     let started = Instant::now();
     let timeout_ms = config.timeout.as_millis().max(1).to_string();
@@ -184,23 +223,63 @@ pub fn run_script(config: &Z3Config, script: &str) -> Result<SolverOutput, Z3Err
             }
         })?;
 
-    {
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| Z3Error::Io("could not open Z3 stdin".into()))?;
-        stdin
-            .write_all(script.as_bytes())
-            .map_err(|error| Z3Error::Io(format!("writing to Z3 stdin: {error}")))?;
-        // Dropping stdin sends EOF, which makes Z3 exit after check-sat.
-    }
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| Z3Error::Io("could not open Z3 stdin".into()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Z3Error::Io("could not open Z3 stdout".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Z3Error::Io("could not open Z3 stderr".into()))?;
 
-    let output = child
-        .wait_with_output()
-        .map_err(|error| Z3Error::Io(format!("waiting for Z3: {error}")))?;
+    // Write and read concurrently with waiting. The script is small, but a
+    // stuck child must not block us on a full pipe.
+    let script = script.to_string();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(script.as_bytes());
+        let _ = stdin.flush();
+        // Dropping stdin sends EOF, which makes Z3 exit after check-sat.
+    });
+    let out_reader = std::thread::spawn(move || read_pipe(stdout));
+    let err_reader = std::thread::spawn(move || read_pipe(stderr));
+
+    let deadline = started + config.timeout + HARD_KILL_GRACE;
+    let mut timed_out = false;
+    let status: Option<ExitStatus> = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(WATCHDOG_POLL);
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = writer.join();
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                return Err(Z3Error::Io(format!("waiting for Z3: {error}")));
+            }
+        }
+    };
+
+    let _ = writer.join();
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
     let elapsed = started.elapsed();
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    if timed_out || status.is_none() {
+        return Err(Z3Error::Timeout { elapsed });
+    }
 
     match SatStatus::parse(&stdout) {
         Some(status) => Ok(SolverOutput {
@@ -209,18 +288,14 @@ pub fn run_script(config: &Z3Config, script: &str) -> Result<SolverOutput, Z3Err
             stderr,
             elapsed,
         }),
-        None => {
-            // A hard timeout can kill Z3 before it prints anything.
-            let timed_out = elapsed >= config.timeout
-                && config.timeout > Duration::from_millis(10)
-                && stderr.to_ascii_lowercase().contains("timeout");
-            if timed_out {
-                Err(Z3Error::Timeout { elapsed })
-            } else {
-                Err(Z3Error::Protocol { stdout, stderr })
-            }
-        }
+        None => Err(Z3Error::Protocol { stdout, stderr }),
     }
+}
+
+fn read_pipe(mut pipe: impl Read) -> String {
+    let mut bytes = Vec::new();
+    let _ = pipe.read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Best-effort extraction of a model from `(get-model)` output.
@@ -284,6 +359,10 @@ mod tests {
             eprintln!("skipping: z3 not installed");
             return;
         };
+        if config.probe().is_err() {
+            eprintln!("skipping: z3 not installed");
+            return;
+        }
         let script = "(set-logic ALL)\n(declare-const x Int)\n(assert (> x 3))\n(check-sat)\n";
         let result = run_script(&config, script).unwrap();
         assert_eq!(result.status, SatStatus::Sat);
@@ -291,5 +370,17 @@ mod tests {
         let script = "(set-logic ALL)\n(declare-const x Int)\n(assert (> x 3))\n(assert (< x 1))\n(check-sat)\n";
         let result = run_script(&config, script).unwrap();
         assert_eq!(result.status, SatStatus::Unsat);
+    }
+
+    #[test]
+    fn discover_does_not_start_a_process() {
+        // A non-existent path must still resolve: discovery is just path and
+        // timeout resolution now. The failure surfaces on validation.
+        let config = Z3Config {
+            path: PathBuf::from("tpt-logos-no-such-z3"),
+            timeout: Duration::from_millis(100),
+        };
+        assert!(config.probe().is_err());
+        assert!(config.validated_version().is_err());
     }
 }

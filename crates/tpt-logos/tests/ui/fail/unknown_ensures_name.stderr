@@ -1,7 +1,5 @@
-error: tpt-logos: `missing` in a refinement predicate is neither a function parameter nor a known constant. Declare it in `logos.consts` (NAME = value) or in the `LOGOS_CONST_missing` environment variable.
- --> tests/ui/fail/unknown_ensures_name.rs:3:1
+error: tpt-logos `refine` on `typo`: `missing` in a refinement predicate is neither a function parameter nor a known constant. Declare it in `logos.consts` (NAME = value) or in the `LOGOS_CONST_missing` environment variable.
+ --> tests/ui/fail/unknown_ensures_name.rs:3:27
   |
 3 | #[refine(ensures(result > missing))]
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  |
-  = note: this error originates in the attribute macro `refine` (in Nightly builds, run with -Z macro-backtrace for more info)
+  |                           ^^^^^^^

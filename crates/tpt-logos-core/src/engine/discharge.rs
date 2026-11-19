@@ -173,7 +173,7 @@ pub fn discharge(
     if let Some(timeout) = options.timeout {
         config.timeout = timeout;
     }
-    let z3_version = match config.probe() {
+    let z3_version = match config.validated_version() {
         Ok(version) => version,
         Err(error) => {
             let message = error.to_string();
@@ -285,7 +285,9 @@ mod tests {
     use crate::oracle::MockOracle;
 
     fn z3_available() -> bool {
-        Z3Config::discover().is_ok()
+        Z3Config::discover()
+            .map(|config| config.probe().is_ok())
+            .unwrap_or(false)
     }
 
     #[test]

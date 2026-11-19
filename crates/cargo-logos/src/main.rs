@@ -57,7 +57,8 @@ struct VerifyArgs {
     #[arg(long)]
     keep_cache: bool,
 
-    /// Clean workspace artifacts first so every macro is re-expanded.
+    /// Clean workspace artifacts first so every macro is re-expanded. This is
+    /// independent of `--keep-cache`.
     #[arg(long)]
     clean: bool,
 
@@ -68,6 +69,10 @@ struct VerifyArgs {
     /// Override the Z3 timeout for every obligation.
     #[arg(long, value_name = "MS")]
     z3_timeout_ms: Option<u64>,
+
+    /// Extra arguments forwarded to `cargo check` (everything after `--`).
+    #[arg(last = true, value_name = "ARGS")]
+    cargo_args: Vec<OsString>,
 }
 
 #[derive(Debug, Args)]
@@ -138,26 +143,35 @@ fn run_verify(args: VerifyArgs) -> i32 {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let target_dir = target_directory_for(&manifest_dir);
-    let proof_log = target_dir.join("logos-proofs.log");
+    let proof_log = absolute_path(&target_dir.join("logos-proofs.log"));
     if let Some(parent) = proof_log.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     clear(&proof_log);
 
-    if args.clean && !args.keep_cache {
+    // `--clean` and `--keep-cache` are independent: cleaning re-expands macros,
+    // while the cache controls whether Z3 is asked again. Previously
+    // `--clean --keep-cache` silently skipped the clean.
+    if args.clean {
         if let Err(error) = clean_workspace(&cargo, args.manifest_path.as_deref()) {
             eprintln!("cargo logos: warning: could not clean workspace artifacts: {error}");
         }
     }
 
     let mut command = Command::new(&cargo);
-    command.arg("check").arg("--workspace").arg("--all-targets");
+    command.arg("check").arg("--all-targets");
+    // With `--workspace`, Cargo ignores `-p` for package selection. Only select
+    // the whole workspace when no explicit packages were requested.
+    if args.packages.is_empty() {
+        command.arg("--workspace");
+    }
     if let Some(path) = &args.manifest_path {
         command.arg("--manifest-path").arg(path);
     }
     for package in &args.packages {
         command.arg("--package").arg(package);
     }
+    command.args(&args.cargo_args);
 
     // Tier 3: no cache (unless explicitly kept), no Tier 2 pruning, deterministic
     // proof log.
@@ -171,7 +185,12 @@ fn run_verify(args: VerifyArgs) -> i32 {
     }
 
     eprintln!(
-        "cargo logos verify: running exhaustive verification (cache disabled) in {}",
+        "cargo logos verify: running exhaustive verification ({}) in {}",
+        if args.keep_cache {
+            "cache enabled"
+        } else {
+            "cache disabled"
+        },
         manifest_dir.display()
     );
     let status = match command.status() {
@@ -202,6 +221,17 @@ fn run_verify(args: VerifyArgs) -> i32 {
         eprintln!("cargo logos: warning: no tpt-logos obligations were recorded");
     }
     0
+}
+
+/// Make a path absolute so compiler processes, which may run with a different
+/// working directory, write the proof log where the CLI reads it.
+fn absolute_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(path))
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Clean artifacts for every workspace member except this CLI.

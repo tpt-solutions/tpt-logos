@@ -18,7 +18,7 @@ License: MIT OR Apache-2.0 · Copyright TPT Solutions
 - [x] Predicate parser (syn): comparisons, &&, ||, !, arithmetic, ensures
 - [x] SMT-LIB v2 emitter
 - [x] Const resolution for names like MAX_DIM
-- [x] z3 IPC wrapper (spawn, stdin, parse sat/unsat/unknown, timeout)
+- [x] z3 IPC wrapper (spawn, stdin, parse sat/unsat/unknown, soft timeout, hard kill watchdog)
 - [x] Missing-z3 fail-closed error + LOGOS_Z3_PATH override
 - [x] `#[refine]` macro emitting compile_error! on unsat/unknown
 - [x] AST-hash cache in target/logos-cache
@@ -43,6 +43,18 @@ License: MIT OR Apache-2.0 · Copyright TPT Solutions
 - [x] cargo-logos binary (`verify` subcommand, unpruned, no cache)
 - [x] GitHub Actions workflow (fmt, clippy, test, logos verify)
 - [x] Docs: tier model, env vars, troubleshooting
+
+## Post-review hardening
+- [x] P0 soundness: reject `as`, `/`, `%` and `u128`, return-range obligation,
+      `ensures` name validation, oracle pruning restricted to unsat, remove
+      `mmul-comm`
+- [x] P1 robustness: one Z3 probe per compiler process, hard process kill,
+      `-p` without an implicit `--workspace`, `--clean` independent of
+      `--keep-cache`, absolute proof-log paths, `--` Cargo passthrough,
+      span-accurate diagnostics
+- [ ] P2: interval/bit-vector overflow for intermediate expressions, matrix
+      shape analysis, call-site precondition checks, host-width `usize`/`isize`
+      bounds, rebuild tracking for `logos.consts` / `logos.caps` / env changes
 
 ## Release
 - [x] cargo publish dry-run for all crates

@@ -4,12 +4,10 @@ error: tpt-logos `rewrite` on `wrong_identity`: assertion #1 failed.
        tpt-logos: could not prove `(+ a b)` ≡ `(* a b)` by equality saturation.
        Saturation did not establish equivalence within the configured budgets (reason: saturated).
        The proof is fail-closed. Check that the expressions are algebraically equal, or raise the #[rewrite(nodes = ..., iters = ..., time_ms = ...)] limits.
- --> tests/ui/fail/rewrite_fails.rs:4:1
+ --> tests/ui/fail/rewrite_fails.rs:6:5
   |
-4 | #[rewrite]
-  | ^^^^^^^^^^
-  |
-  = note: this error originates in the attribute macro `rewrite` (in Nightly builds, run with -Z macro-backtrace for more info)
+6 |     logos::assert_eq!(a + b, a * b);
+  |     ^^^^^
 
 warning: unused variable: `a`
  --> tests/ui/fail/rewrite_fails.rs:5:19

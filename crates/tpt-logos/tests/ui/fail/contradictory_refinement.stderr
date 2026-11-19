@@ -1,8 +1,6 @@
 error: tpt-logos `refine` on `impossible`: tpt-logos: refinement predicates are contradictory (the solver returned `unsat` where a model was required). No value can satisfy them.
        Obligation: refine:impossible:pre
- --> tests/ui/fail/contradictory_refinement.rs:3:1
+ --> tests/ui/fail/contradictory_refinement.rs:3:10
   |
 3 | #[refine(x > 0, x < 0)]
-  | ^^^^^^^^^^^^^^^^^^^^^^^
-  |
-  = note: this error originates in the attribute macro `refine` (in Nightly builds, run with -Z macro-backtrace for more info)
+  |          ^

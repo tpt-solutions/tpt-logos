@@ -4,7 +4,7 @@ use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
-use syn::{Expr, ItemFn, Lit, LitStr, MetaNameValue, Token, Type};
+use syn::{Expr, ItemFn, Lit, MetaNameValue, Token, Type};
 
 use tpt_logos_core::engine::discharge::{discharge, DischargeOptions, DischargeReport};
 use tpt_logos_core::engine::smt::SmtQuery;
@@ -12,14 +12,24 @@ use tpt_logos_core::oracle::{eve_prune_enabled, VerificationOracle};
 use tpt_logos_core::proof::{record, ProofStatus};
 use tpt_logos_core::CommandOracle;
 
-/// Emit a `compile_error!` followed by the original item, so downstream errors
-/// are not hidden by the missing item.
-pub fn fail_tokens(message: impl Into<String>, item: TokenStream) -> TokenStream {
-    let message = LitStr::new(&message.into(), Span::call_site());
+/// Emit a `compile_error!` at the error's span, followed by the original item,
+/// so downstream errors are not hidden by the missing item.
+pub fn fail_tokens(error: syn::Error, item: TokenStream) -> TokenStream {
+    let compile_error = error.to_compile_error();
     quote! {
-        compile_error!(#message);
+        #compile_error
         #item
     }
+}
+
+/// The span of a token stream, or the call site when it is empty.
+pub fn stream_span(stream: &TokenStream) -> Span {
+    stream
+        .clone()
+        .into_iter()
+        .next()
+        .map(|token| token.span())
+        .unwrap_or_else(Span::call_site)
 }
 
 /// Parse `name = value` attribute arguments.

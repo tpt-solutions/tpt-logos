@@ -22,7 +22,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use proc_macro2::Span;
 use quote::ToTokens;
+use syn::spanned::Spanned;
 use syn::{BinOp, Expr, Lit, Member, UnOp};
 
 use crate::consts::ConstResolver;
@@ -52,24 +54,30 @@ impl Term {
 }
 
 /// A lowering failure. Messages are written for the person reading a
-/// `compile_error!` in their editor.
+/// `compile_error!` in their editor, and the span points at the offending
+/// subexpression so the caret lands on the actual problem.
 #[derive(Clone, Debug)]
 pub struct LowerError {
     pub message: String,
+    pub span: Span,
 }
 
 impl LowerError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            span: Span::call_site(),
         }
     }
 
     fn unsupported(expr: &Expr, why: &str) -> Self {
-        Self::new(format!(
-            "tpt-logos cannot translate `{}` into SMT: {why}",
-            expr_to_string(expr)
-        ))
+        Self {
+            message: format!(
+                "cannot translate `{}` into SMT: {why}",
+                expr_to_string(expr)
+            ),
+            span: expr.span(),
+        }
     }
 }
 

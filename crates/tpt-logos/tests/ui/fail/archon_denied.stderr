@@ -1,9 +1,7 @@
 error: tpt-logos `prove_archon` on `teleport`: capability proof failed.
        unknown capability `TELEPORT` (known capabilities: ADMIN, EXEC, READ, READ_WRITE, WRITE). Declare it in `logos.caps` or `LOGOS_CAPS`.
        Declare custom capabilities in `logos.caps` or `LOGOS_CAPS`.
- --> tests/ui/fail/archon_denied.rs:3:1
+ --> tests/ui/fail/archon_denied.rs:3:22
   |
 3 | #[prove_archon(cap = "TELEPORT")]
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  |
-  = note: this error originates in the attribute macro `prove_archon` (in Nightly builds, run with -Z macro-backtrace for more info)
+  |                      ^^^^^^^^^^

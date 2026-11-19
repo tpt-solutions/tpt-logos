@@ -9,13 +9,14 @@ proofs**. Every tier uses the same engine; they differ in caching and guidance.
 
 1. lowers predicates to SMT-LIB v2,
 2. fingerprints the query (declarations, assertions, expected answer and engine
-   version), then validates the configured Z3 binary and reads its version,
+   version), then validates the configured Z3 binary and reads its version (at
+   most once per compiler process per executable),
 3. looks up `target/logos-cache/v1/<hash>.txt`,
 4. asks Z3 for a verdict only on a miss,
 5. records the verdict for the proof log (if configured).
 
-An unchanged obligation avoids a solver query; the engine still validates the
-configured solver binary. The cache never stores `unknown`, and a
+An unchanged obligation avoids a solver query; the engine still performs a
+single `z3 -version` check per process. The cache never stores `unknown`, and a
 missing/corrupt cache entry is a miss — never a proof.
 
 **Cost:** first build O(queries); incremental builds avoid solver queries for
@@ -61,23 +62,29 @@ cargo logos verify
 
 The subcommand:
 
-1. runs `cargo check --workspace --all-targets`,
-2. forces `LOGOS_NO_CACHE=1` and `LOGOS_EVE_PRUNE=0`,
-3. points `LOGOS_PROOF_LOG` at `target/logos-proofs.log` (each compiler
-   process writes `target/logos-proofs.log.<pid>.log`),
+1. runs `cargo check --workspace --all-targets`, or `cargo check --all-targets
+   -p <spec>` when `-p/--package` is given (`--workspace` would otherwise win),
+2. forces `LOGOS_NO_CACHE=1` and `LOGOS_EVE_PRUNE=0` unless `--keep-cache` is
+   passed,
+3. points `LOGOS_PROOF_LOG` at the absolute path
+   `<target>/logos-proofs.log` (each compiler process writes
+   `logos-proofs.log.<pid>.log` next to it),
 4. summarises every obligation and exits nonzero on any `FAIL`, on a cargo
    failure, or (with `--require-proofs`) when nothing was proved.
 
 Useful flags: `--manifest-path`, `-p/--package`, `--clean` (rebuild workspace
-members so macros re-expand; use in CI), `--keep-cache` (debug only),
-`--z3-timeout-ms`, `--require-proofs`.
+members so macros re-expand; independent of the cache), `--keep-cache` (reuse
+cached verdicts; debug only), `--z3-timeout-ms`, `--require-proofs`. Everything
+after `--` is forwarded to `cargo check`, for example
+`cargo logos verify -- --all-features`.
 
 ## Fail-closed rules
 
 | Situation | Result |
 | --- | --- |
 | Z3 missing / cannot spawn | compile error with installation hints |
-| Z3 timeout | compile error |
+| Z3 soft timeout (`unknown`) | compile error |
+| Z3 ignores the timeout / hangs | process killed after timeout + 1s; compile error |
 | `unknown` | compile error |
 | Refinement set unsatisfiable | compile error (contradictory predicates) |
 | `ensures` violated | compile error with a model |
