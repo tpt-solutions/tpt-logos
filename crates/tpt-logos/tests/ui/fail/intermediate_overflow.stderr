@@ -1,0 +1,5 @@
+error: tpt-logos `refine` on `overflowing_intermediate`: the intermediate expression `x + 1` is not provably within the return type's range [-9223372036854775808, 9223372036854775807]. Rust evaluates it before the function returns, so it can panic or wrap even when the final value fits. Add a precondition that bounds the operands, or use checked/saturating arithmetic.
+ --> tests/ui/fail/intermediate_overflow.rs:7:6
+  |
+7 |     (x + 1) - 1
+  |      ^

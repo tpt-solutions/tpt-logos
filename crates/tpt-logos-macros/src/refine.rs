@@ -4,7 +4,7 @@
 //! proved against the function's tail expression. The function itself is emitted
 //! unchanged: there is zero runtime representation of the proof.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::{Span, TokenStream};
 use syn::parse::Parser;
@@ -13,21 +13,30 @@ use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{Block, Expr, FnArg, ImplItemFn, ItemFn, Pat, Stmt, Token, Type};
 
-use tpt_logos_core::engine::predicate::Lowerer;
+use tpt_logos_core::engine::predicate::{Intermediate, Lowerer};
 use tpt_logos_core::engine::smt::{Expect, SmtQuery, Sort};
-use tpt_logos_core::ConstResolver;
+use tpt_logos_core::{ConstResolver, PointerWidth};
 
 use crate::common::{discharge_obligation, fail_tokens, is_integer_type, render, stream_span};
 
+/// What the macro needs to know after a successful expansion.
+struct Expansion {
+    is_method: bool,
+    /// `LOGOS_CONST_*` names that must invalidate the build when they change.
+    extra_env: Vec<String>,
+}
+
 pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     match expand_inner(attr, &item) {
-        Ok(()) => item,
+        Ok(expansion) => {
+            crate::tracking::append(item, expansion.is_method, &expansion.extra_env)
+        }
         Err(error) => fail_tokens(error, item),
     }
 }
 
-fn expand_inner(attr: TokenStream, item: &TokenStream) -> Result<(), syn::Error> {
-    let (name, signature, block) = parse_function(item)?;
+fn expand_inner(attr: TokenStream, item: &TokenStream) -> Result<Expansion, syn::Error> {
+    let (name, signature, block, is_method) = parse_function(item)?;
 
     let exprs = parse_predicates(attr.clone())?;
     if exprs.is_empty() {
@@ -49,7 +58,12 @@ fn expand_inner(attr: TokenStream, item: &TokenStream) -> Result<(), syn::Error>
         }
     }
 
-    let consts = ConstResolver::from_environment();
+    let consts = ConstResolver::from_environment().map_err(|error| {
+        syn::Error::new(
+            stream_span(&attr),
+            format!("tpt-logos `refine` on `{name}`: {error}"),
+        )
+    })?;
     let params = collect_params(&signature);
 
     // Fail-closed name resolution: every free name must be a parameter, a known
@@ -64,6 +78,7 @@ fn expand_inner(attr: TokenStream, item: &TokenStream) -> Result<(), syn::Error>
             format!("tpt-logos `refine` on `{name}`: {error}"),
         )
     })?;
+    let mut extra_env = tracked_env_names(&pre_paths.paths, &params);
 
     let mut lowerer = Lowerer::new(&consts);
     let mut premises = Vec::new();
@@ -79,13 +94,13 @@ fn expand_inner(attr: TokenStream, item: &TokenStream) -> Result<(), syn::Error>
         })?);
     }
 
-    let bounds = param_bounds(&params).map_err(|error| {
+    let bounds = param_bounds(&params, consts.pointer_width()).map_err(|error| {
         syn::Error::new(
             error.span(),
             format!("tpt-logos `refine` on `{name}`: {error}"),
         )
     })?;
-    let ret_bounds = return_type_bounds(&signature).map_err(|error| {
+    let ret_bounds = return_type_bounds(&signature, consts.pointer_width()).map_err(|error| {
         syn::Error::new(
             error.span(),
             format!("tpt-logos `refine` on `{name}`: {error}"),
@@ -124,7 +139,7 @@ fn expand_inner(attr: TokenStream, item: &TokenStream) -> Result<(), syn::Error>
 
     // Postconditions: prove that the returned expression satisfies `ensures`.
     if !postconditions.is_empty() {
-        prove_postconditions(
+        let post_env = prove_postconditions(
             &name,
             &block,
             &params,
@@ -135,9 +150,15 @@ fn expand_inner(attr: TokenStream, item: &TokenStream) -> Result<(), syn::Error>
             &postconditions,
             &mut lowerer,
         )?;
+        extra_env.extend(post_env);
     }
 
-    Ok(())
+    extra_env.sort();
+    extra_env.dedup();
+    Ok(Expansion {
+        is_method,
+        extra_env,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -151,7 +172,7 @@ fn prove_postconditions(
     premises: &[String],
     postconditions: &[Expr],
     lowerer: &mut Lowerer<'_>,
-) -> Result<(), syn::Error> {
+) -> Result<Vec<String>, syn::Error> {
     let body = tail_expression(block).map_err(|error| {
         syn::Error::new(
             error.span(),
@@ -176,6 +197,7 @@ fn prove_postconditions(
             format!("tpt-logos `refine` on `{name}`: {error}"),
         )
     })?;
+    let extra_env = tracked_env_names(&post_paths.paths, params);
 
     let mut body_paths = PathCollector::default();
     body_paths.visit_expr(body);
@@ -186,7 +208,7 @@ fn prove_postconditions(
         )
     })?;
 
-    let body_term = lowerer.lower(body).map_err(|error| {
+    let (body_term, mut intermediates) = lowerer.lower_tracked(body).map_err(|error| {
         syn::Error::new(
             error.span,
             format!(
@@ -196,6 +218,9 @@ fn prove_postconditions(
             ),
         )
     })?;
+    // Post-order lowering means the last entry is the whole body, which the
+    // existing return-range obligation already checks.
+    intermediates.pop();
 
     // Rust integer arithmetic can panic or wrap. Prove the returned term fits
     // the function's return type before assuming that range in the `ensures`
@@ -246,6 +271,19 @@ fn prove_postconditions(
         }
     }
 
+    // Each arithmetic subexpression is evaluated before the final value, so it
+    // must fit the return type too. `(x + 1) - 1` fits at `x == i64::MAX`, but
+    // the inner `x + 1` does not.
+    prove_intermediate_ranges(
+        name,
+        &intermediates,
+        params,
+        bounds,
+        ret_bounds,
+        premises,
+        lowerer,
+    )?;
+
     let body_text = body_term.text.clone();
     lowerer.bind("result", body_term.clone());
     lowerer.bind("ret", body_term);
@@ -293,15 +331,80 @@ fn prove_postconditions(
             ),
         ));
     }
+    Ok(extra_env)
+}
+
+/// Prove that every arithmetic subexpression fits the return type's range.
+///
+/// The check is separate from the final-value check so the diagnostic can point
+/// at the exact subexpression that overflows. Results are deduplicated by their
+/// SMT term to avoid repeated solver calls for identical subexpressions.
+#[allow(clippy::too_many_arguments)]
+fn prove_intermediate_ranges(
+    name: &str,
+    intermediates: &[Intermediate],
+    params: &BTreeMap<String, Type>,
+    bounds: &BTreeMap<String, (i128, i128)>,
+    ret_bounds: Option<(i128, i128)>,
+    premises: &[String],
+    lowerer: &mut Lowerer<'_>,
+) -> Result<(), syn::Error> {
+    let Some((min, max)) = ret_bounds else {
+        return Ok(());
+    };
+    let mut seen = BTreeSet::new();
+    for (index, intermediate) in intermediates.iter().enumerate() {
+        if !seen.insert(intermediate.text.clone()) {
+            continue;
+        }
+        let mut range =
+            SmtQuery::new(format!("refine:{name}:intermediate:{index}")).expect(Expect::Unsat);
+        declare_params(&mut range, params);
+        for (param, (low, high)) in bounds {
+            range.assert(format!("(>= {param} {low})"));
+            range.assert(format!("(<= {param} {high})"));
+        }
+        for premise in premises {
+            range.assert(premise.clone());
+        }
+        range.assert(format!(
+            "(or (< {} {min}) (> {} {max}))",
+            intermediate.text, intermediate.text
+        ));
+        lowerer.apply_declarations(&mut range);
+
+        let report = discharge_obligation(&range, &tpt_logos_core::DischargeOptions::default())
+            .map_err(|error| {
+                syn::Error::new(
+                    intermediate.span,
+                    format!("tpt-logos `refine` on `{name}`: {error}"),
+                )
+            })?;
+        if !report.passed() {
+            return Err(syn::Error::new(
+                intermediate.span,
+                format!(
+                    "tpt-logos `refine` on `{name}`: the intermediate expression `{}` is not \
+                     provably within the return type's range [{min}, {max}]. Rust evaluates it \
+                     before the function returns, so it can panic or wrap even when the final \
+                     value fits. Add a precondition that bounds the operands, or use \
+                     checked/saturating arithmetic.",
+                    intermediate.source
+                ),
+            ));
+        }
+    }
     Ok(())
 }
 
-fn parse_function(item: &TokenStream) -> Result<(String, syn::Signature, Block), syn::Error> {
+fn parse_function(
+    item: &TokenStream,
+) -> Result<(String, syn::Signature, Block, bool), syn::Error> {
     if let Ok(item) = syn::parse2::<ItemFn>(item.clone()) {
-        return Ok((item.sig.ident.to_string(), item.sig, *item.block));
+        return Ok((item.sig.ident.to_string(), item.sig, *item.block, false));
     }
     if let Ok(item) = syn::parse2::<ImplItemFn>(item.clone()) {
-        return Ok((item.sig.ident.to_string(), item.sig, item.block));
+        return Ok((item.sig.ident.to_string(), item.sig, item.block, true));
     }
     Err(syn::Error::new(
         stream_span(item),
@@ -359,10 +462,12 @@ fn declare_params(query: &mut SmtQuery, params: &BTreeMap<String, Type>) {
 /// Type-driven bounds make the proof model closer to Rust semantics.
 fn param_bounds(
     params: &BTreeMap<String, Type>,
+    pointer_width: PointerWidth,
 ) -> Result<BTreeMap<String, (i128, i128)>, syn::Error> {
     let mut bounds = BTreeMap::new();
     for (name, ty) in params {
-        if let Some(bound) = integer_type_bounds(ty, &format!("parameter `{name}`"))? {
+        if let Some(bound) = integer_type_bounds(ty, &format!("parameter `{name}`"), pointer_width)?
+        {
             bounds.insert(name.clone(), bound);
         }
     }
@@ -370,10 +475,13 @@ fn param_bounds(
 }
 
 /// The range of the declared return type, when it is an integer.
-fn return_type_bounds(signature: &syn::Signature) -> Result<Option<(i128, i128)>, syn::Error> {
+fn return_type_bounds(
+    signature: &syn::Signature,
+    pointer_width: PointerWidth,
+) -> Result<Option<(i128, i128)>, syn::Error> {
     match &signature.output {
         syn::ReturnType::Default => Ok(None),
-        syn::ReturnType::Type(_, ty) => integer_type_bounds(ty, "return type"),
+        syn::ReturnType::Type(_, ty) => integer_type_bounds(ty, "return type", pointer_width),
     }
 }
 
@@ -382,7 +490,11 @@ fn return_type_bounds(signature: &syn::Signature) -> Result<Option<(i128, i128)>
 /// `u128` is rejected explicitly: `u128::MAX as i128` is `-1`, which would
 /// produce a contradictory `[0, -1]` range and either reject every obligation
 /// or (worse) hide the problem in a later query.
-fn integer_type_bounds(ty: &Type, context: &str) -> Result<Option<(i128, i128)>, syn::Error> {
+fn integer_type_bounds(
+    ty: &Type,
+    context: &str,
+    pointer_width: PointerWidth,
+) -> Result<Option<(i128, i128)>, syn::Error> {
     let Type::Path(path) = ty else {
         return Ok(None);
     };
@@ -404,13 +516,13 @@ fn integer_type_bounds(ty: &Type, context: &str) -> Result<Option<(i128, i128)>,
                 ),
             ))
         }
-        "usize" => Some((0, usize::MAX as i128)),
+        "usize" => Some((0, pointer_width.usize_max())),
         "i8" => Some((i8::MIN as i128, i8::MAX as i128)),
         "i16" => Some((i16::MIN as i128, i16::MAX as i128)),
         "i32" => Some((i32::MIN as i128, i32::MAX as i128)),
         "i64" => Some((i64::MIN as i128, i64::MAX as i128)),
         "i128" => Some((i128::MIN, i128::MAX)),
-        "isize" => Some((isize::MIN as i128, isize::MAX as i128)),
+        "isize" => Some((pointer_width.isize_min(), pointer_width.isize_max())),
         _ => None,
     };
     Ok(bounds)
@@ -521,10 +633,49 @@ fn validate_paths(
     Ok(())
 }
 
+/// Environment variables that can change how a free name resolves.
+///
+/// Emitting `option_env!` for them in the generated code makes Cargo rebuild the
+/// crate when a `LOGOS_CONST_*` value changes, even though the source did not.
+fn tracked_env_names(
+    paths: &[(Vec<String>, Span)],
+    params: &BTreeMap<String, Type>,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    for (segments, _) in paths {
+        if segments.len() == 1 {
+            let name = &segments[0];
+            if name == "self"
+                || name == "result"
+                || name == "ret"
+                || params.contains_key(name)
+            {
+                continue;
+            }
+            names.push(format!("LOGOS_CONST_{name}"));
+        } else {
+            names.push(format!(
+                "LOGOS_CONST_{}",
+                segments.join("_").to_uppercase()
+            ));
+            if let Some(last) = segments.last() {
+                names.push(format!("LOGOS_CONST_{last}"));
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use syn::parse_quote;
+
+    fn host_width() -> PointerWidth {
+        PointerWidth::host()
+    }
 
     #[test]
     fn rejects_u128_parameters() {
@@ -534,7 +685,7 @@ mod tests {
             }
         );
         let params = collect_params(&item.sig);
-        let error = param_bounds(&params).unwrap_err().to_string();
+        let error = param_bounds(&params, host_width()).unwrap_err().to_string();
         assert!(error.contains("u128"), "{error}");
     }
 
@@ -546,12 +697,29 @@ mod tests {
             }
         );
         let params = collect_params(&item.sig);
-        let bounds = param_bounds(&params).unwrap();
+        let bounds = param_bounds(&params, host_width()).unwrap();
         assert_eq!(bounds["x"], (i64::MIN as i128, i64::MAX as i128));
         assert_eq!(bounds["y"], (0, u8::MAX as i128));
         assert_eq!(
-            return_type_bounds(&item.sig).unwrap(),
+            return_type_bounds(&item.sig, host_width()).unwrap(),
             Some((0, u16::MAX as i128))
+        );
+    }
+
+    #[test]
+    fn usize_bounds_follow_the_configured_width() {
+        let item: ItemFn = parse_quote!(
+            fn sample(x: usize) -> isize {
+                x as isize
+            }
+        );
+        let params = collect_params(&item.sig);
+        let narrow = PointerWidth::new(32).unwrap();
+        let bounds = param_bounds(&params, narrow).unwrap();
+        assert_eq!(bounds["x"], (0, u32::MAX as i128));
+        assert_eq!(
+            return_type_bounds(&item.sig, narrow).unwrap(),
+            Some((i32::MIN as i128, i32::MAX as i128))
         );
     }
 
@@ -562,7 +730,26 @@ mod tests {
                 x as u128
             }
         );
-        let error = return_type_bounds(&item.sig).unwrap_err().to_string();
+        let error = return_type_bounds(&item.sig, host_width())
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("u128"), "{error}");
+    }
+
+    #[test]
+    fn tracks_constants_used_by_predicates() {
+        let item: ItemFn = parse_quote!(
+            fn sample(x: i64) -> i64 {
+                x
+            }
+        );
+        let params = collect_params(&item.sig);
+        let mut paths = PathCollector::default();
+        paths.visit_expr(&parse_quote!(x <= MAX_DIM));
+        paths.visit_expr(&parse_quote!(i64::MAX >= x));
+        let names = tracked_env_names(&paths.paths, &params);
+        assert!(names.contains(&"LOGOS_CONST_MAX_DIM".to_string()));
+        assert!(names.contains(&"LOGOS_CONST_I64_MAX".to_string()));
+        assert!(!names.contains(&"LOGOS_CONST_x".to_string()));
     }
 }

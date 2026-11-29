@@ -17,12 +17,12 @@ use crate::common::{fail_tokens, parse_name_values, proof, stream_span, string_v
 
 pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     match expand_inner(attr, &item) {
-        Ok(()) => item,
+        Ok(is_method) => crate::tracking::append(item, is_method, &[]),
         Err(error) => fail_tokens(error, item),
     }
 }
 
-fn expand_inner(attr: TokenStream, item: &TokenStream) -> Result<(), syn::Error> {
+fn expand_inner(attr: TokenStream, item: &TokenStream) -> Result<bool, syn::Error> {
     let function = super::common::FnLike::parse(item.clone()).map_err(|error| {
         syn::Error::new(
             error.span(),
@@ -30,6 +30,7 @@ fn expand_inner(attr: TokenStream, item: &TokenStream) -> Result<(), syn::Error>
         )
     })?;
     let name = function.name();
+    let is_method = matches!(&function, super::common::FnLike::Method(_));
 
     let values = parse_name_values(attr.clone()).map_err(|error| {
         syn::Error::new(
@@ -120,7 +121,7 @@ fn expand_inner(attr: TokenStream, item: &TokenStream) -> Result<(), syn::Error>
                 &format!("archon:{name}"),
                 &format!("capability `{capability}` grants [{}]", rights.join(",")),
             );
-            Ok(())
+            Ok(is_method)
         }
         CapabilityVerdict::Denied { reason } => Err(syn::Error::new(
             capability_span.unwrap_or_else(|| stream_span(&attr)),

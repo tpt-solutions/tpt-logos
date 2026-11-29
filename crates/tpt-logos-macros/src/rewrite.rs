@@ -20,12 +20,15 @@ use crate::common::{fail_tokens, parse_name_values, proof, render, stream_span, 
 
 pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     match expand_inner(attr, item.clone()) {
-        Ok(tokens) => tokens,
+        Ok((tokens, is_method)) => crate::tracking::append(tokens, is_method, &[]),
         Err(error) => fail_tokens(error, item),
     }
 }
 
-fn expand_inner(attr: TokenStream, item: TokenStream) -> Result<TokenStream, syn::Error> {
+fn expand_inner(
+    attr: TokenStream,
+    item: TokenStream,
+) -> Result<(TokenStream, bool), syn::Error> {
     let mut free: Option<ItemFn> = syn::parse2(item.clone()).ok();
     let mut method: Option<ImplItemFn> = if free.is_none() {
         syn::parse2(item.clone()).ok()
@@ -42,19 +45,20 @@ fn expand_inner(attr: TokenStream, item: TokenStream) -> Result<TokenStream, syn
             ))
         }
     };
+    let is_method = method.is_some();
 
     verify(attr, &name, block)?;
 
     if let Some(item) = free.as_mut() {
         item.attrs
             .push(syn::parse_quote!(#[allow(unused_variables)]));
-        Ok(quote!(#item))
+        Ok((quote!(#item), is_method))
     } else if let Some(item) = method.as_mut() {
         item.attrs
             .push(syn::parse_quote!(#[allow(unused_variables)]));
-        Ok(quote!(#item))
+        Ok((quote!(#item), is_method))
     } else {
-        Ok(item)
+        Ok((item, is_method))
     }
 }
 

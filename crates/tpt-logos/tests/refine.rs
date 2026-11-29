@@ -18,6 +18,24 @@ fn bounded(value: usize) -> usize {
     value
 }
 
+// Every arithmetic subexpression is checked, not just the final value:
+// `(x + 1) + 1` needs `x < i64::MAX - 1`.
+#[refine(x >= 0, x < i64::MAX - 1, ensures(result > x))]
+fn increment_twice(x: i64) -> i64 {
+    (x + 1) + 1
+}
+
+// Arithmetic in a condition is not part of the returned value, so a wide `u64`
+// operand is not checked against the `u8` return type.
+#[refine(x <= 1000, ensures(result == 1))]
+fn condition_only(x: u64) -> u8 {
+    if x + 1 > 0 {
+        1
+    } else {
+        0
+    }
+}
+
 #[prove_archon(cap = "READ_WRITE", requires = "READ")]
 fn write_shared(bytes: &mut [u8], value: u8) {
     bytes[0] = value;
@@ -38,6 +56,8 @@ fn refined_functions_keep_their_runtime_behaviour() {
     assert_eq!(create_matrix(4), 4);
     assert_eq!(successor(41), 42);
     assert_eq!(bounded(3), 3);
+    assert_eq!(increment_twice(40), 42);
+    assert_eq!(condition_only(1000), 1);
 
     let mut bytes = [0u8; 1];
     write_shared(&mut bytes, 9);

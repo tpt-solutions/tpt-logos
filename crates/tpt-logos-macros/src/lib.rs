@@ -14,6 +14,7 @@ mod archon;
 mod common;
 mod refine;
 mod rewrite;
+mod tracking;
 
 use proc_macro::TokenStream;
 
