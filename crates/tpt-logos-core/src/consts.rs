@@ -13,15 +13,29 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::pointer::PointerWidth;
+
 /// A deterministic map from constant names to integer values.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ConstResolver {
     values: BTreeMap<String, i128>,
+    pointer_width: PointerWidth,
+}
+
+impl Default for ConstResolver {
+    fn default() -> Self {
+        Self::builtin()
+    }
 }
 
 impl ConstResolver {
-    /// A resolver with only the built-in integer limits.
+    /// A resolver with the built-in integer limits for the host pointer width.
     pub fn builtin() -> Self {
+        Self::builtin_for(PointerWidth::host())
+    }
+
+    /// A resolver with the built-in integer limits for an explicit target width.
+    pub fn builtin_for(pointer_width: PointerWidth) -> Self {
         let mut values = BTreeMap::new();
         let builtins: &[(&str, i128)] = &[
             ("I8_MIN", i8::MIN as i128),
@@ -32,26 +46,33 @@ impl ConstResolver {
             ("I32_MAX", i32::MAX as i128),
             ("I64_MIN", i64::MIN as i128),
             ("I64_MAX", i64::MAX as i128),
-            ("ISIZE_MIN", isize::MIN as i128),
-            ("ISIZE_MAX", isize::MAX as i128),
+            ("ISIZE_MIN", pointer_width.isize_min()),
+            ("ISIZE_MAX", pointer_width.isize_max()),
             ("U8_MAX", u8::MAX as i128),
             ("U16_MAX", u16::MAX as i128),
             ("U32_MAX", u32::MAX as i128),
             ("U64_MAX", u64::MAX as i128),
-            ("USIZE_MAX", usize::MAX as i128),
+            ("USIZE_MAX", pointer_width.usize_max()),
             ("TRUE", 1),
             ("FALSE", 0),
         ];
         for (name, value) in builtins {
             values.insert((*name).to_string(), *value);
         }
-        Self { values }
+        Self {
+            values,
+            pointer_width,
+        }
     }
 
     /// Build a resolver from the ambient compile environment: `logos.consts`
     /// in `CARGO_MANIFEST_DIR`, then `LOGOS_CONST_*` variables.
-    pub fn from_environment() -> Self {
-        let mut resolver = Self::builtin();
+    ///
+    /// An invalid `LOGOS_POINTER_WIDTH` is an error, not a fallback: using the
+    /// wrong width would make `usize`/`isize` bounds unsound.
+    pub fn from_environment() -> Result<Self, String> {
+        let pointer_width = PointerWidth::from_env()?;
+        let mut resolver = Self::builtin_for(pointer_width);
         if let Some(dir) = std::env::var_os("CARGO_MANIFEST_DIR") {
             resolver.load_file(Path::new(&dir).join("logos.consts"));
         }
@@ -62,7 +83,12 @@ impl ConstResolver {
                 }
             }
         }
-        resolver
+        Ok(resolver)
+    }
+
+    /// The pointer width used for `usize`/`isize` bounds and constants.
+    pub fn pointer_width(&self) -> PointerWidth {
+        self.pointer_width
     }
 
     /// Insert or override a constant.

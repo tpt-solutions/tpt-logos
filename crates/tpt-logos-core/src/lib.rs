@@ -15,6 +15,7 @@ pub mod capability;
 pub mod consts;
 pub mod engine;
 pub mod oracle;
+pub mod pointer;
 pub mod proof;
 pub mod rewrite;
 pub mod z3;
@@ -27,6 +28,7 @@ pub use engine::discharge::{discharge, DischargeOptions, DischargeReport};
 pub use engine::predicate::{expr_to_string, LowerError, Lowerer, Term};
 pub use engine::smt::{Decl, Expect, SmtQuery, Sort};
 pub use oracle::{CommandOracle, OracleAdvice, SmtObligation, VerificationOracle};
+pub use pointer::PointerWidth;
 pub use rewrite::{RewriteDirection, RewriteRule, RuleSpec};
 pub use z3::{SatStatus, SolverOutput, Z3Config, Z3Error};
 
