@@ -18,6 +18,7 @@ use tpt_logos_core::proof::{clear, collect, summarise, ProofSummary};
 
 mod doctor;
 mod init;
+mod target;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -79,6 +80,11 @@ struct VerifyArgs {
     /// Override the Z3 timeout for every obligation.
     #[arg(long, value_name = "MS")]
     z3_timeout_ms: Option<u64>,
+
+    /// Target triple to verify. Sets `LOGOS_POINTER_WIDTH` from the target's
+    /// architecture and forwards `--target` to `cargo check`.
+    #[arg(long, value_name = "TRIPLE")]
+    target: Option<String>,
 
     /// Extra arguments forwarded to `cargo check` (everything after `--`).
     #[arg(last = true, value_name = "ARGS")]
@@ -161,6 +167,16 @@ fn run_verify(args: VerifyArgs) -> i32 {
     }
     clear(&proof_log);
 
+    // Resolve the target pointer width before building. `usize`/`isize` bounds
+    // are width-dependent and a proc macro cannot see Cargo's target cfg.
+    let resolved = match target::resolve(&manifest_dir, args.target.as_deref(), &args.cargo_args) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            eprintln!("cargo logos: {error}");
+            return 1;
+        }
+    };
+
     // `--clean` and `--keep-cache` are independent: cleaning re-expands macros,
     // while the cache controls whether Z3 is asked again. Previously
     // `--clean --keep-cache` silently skipped the clean.
@@ -183,6 +199,9 @@ fn run_verify(args: VerifyArgs) -> i32 {
     for package in &args.packages {
         command.arg("--package").arg(package);
     }
+    if let Some(target) = &args.target {
+        command.arg("--target").arg(target);
+    }
     command.args(&args.cargo_args);
 
     // Tier 3: no cache (unless explicitly kept), no Tier 2 pruning, deterministic
@@ -192,6 +211,9 @@ fn run_verify(args: VerifyArgs) -> i32 {
     }
     command.env("LOGOS_EVE_PRUNE", "0");
     command.env("LOGOS_PROOF_LOG", &proof_log);
+    if let Some(width) = resolved.width {
+        command.env("LOGOS_POINTER_WIDTH", width.bits().to_string());
+    }
     if let Some(timeout) = args.z3_timeout_ms {
         command.env("LOGOS_Z3_TIMEOUT_MS", timeout.to_string());
     }
@@ -205,6 +227,7 @@ fn run_verify(args: VerifyArgs) -> i32 {
         },
         manifest_dir.display()
     );
+    eprintln!("cargo logos verify: pointer width {}", resolved.description);
     let status = match command.status() {
         Ok(status) => status,
         Err(error) => {

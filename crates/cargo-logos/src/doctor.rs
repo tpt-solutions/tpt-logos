@@ -71,6 +71,7 @@ pub fn run(args: DoctorArgs) -> i32 {
 
     check_package(&manifest, &manifest_dir, &mut report);
     check_z3(&mut report);
+    check_pointer_width(&manifest_dir, &mut report);
     check_consts(&manifest_dir, &mut report);
     check_caps(&manifest_dir, &mut report);
     check_cache_and_annotations(&manifest, &manifest_dir, &mut report);
@@ -219,6 +220,13 @@ fn check_z3(report: &mut Report) {
                 ),
             ),
         },
+    }
+}
+
+fn check_pointer_width(manifest_dir: &Path, report: &mut Report) {
+    match crate::target::resolve(manifest_dir, None, &[]) {
+        Ok(resolved) => report.ok("pointer width", resolved.description),
+        Err(error) => report.fail("pointer width", error),
     }
 }
 
@@ -430,6 +438,7 @@ fn check_environment(report: &mut Report) {
         "LOGOS_ORACLE_CMD",
         "LOGOS_PROOF_LOG",
         "LOGOS_CAPS",
+        "LOGOS_POINTER_WIDTH",
     ];
     let set: Vec<String> = KEYS
         .iter()
