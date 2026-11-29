@@ -87,3 +87,35 @@ License: MIT OR Apache-2.0 · Copyright TPT Solutions
   one `refine:<fn>:range` record per `ensures` function. Proof records are
   written per compiler process (`<LOGOS_PROOF_LOG>.<pid>.log`) and aggregated by
   the CLI.
+
+## Review follow-ups (2026-11-29)
+
+### Blockers and CI
+- [ ] `cargo fmt --all --check` fails on `crates/cargo-logos/src/target.rs`; run `cargo fmt` and keep the CI gate green
+- [ ] Adoption blocker: `template/Cargo.toml` and `cargo logos init` depend on `tpt-logos = "0.1.0"` from crates.io, which is unpublished. Publish first, or fall back to a git/path dependency until then
+- [ ] Add a CI matrix for Windows and macOS; the action advertises them but only `ubuntu-latest` is tested
+- [ ] Make the Windows Z3 install in `action.yml` fail loudly instead of `continue-on-error`, or document the fallback clearly
+- [ ] Reconcile `spec.txt` and `spec.md` (two copies of the same spec) and decide which is canonical
+
+### Soundness and caching
+- [ ] Replace the `DefaultHasher` cache key (`engine/smt.rs`, `engine/discharge.rs`) with a SHA-256 digest of the SMT text; `DefaultHasher` is not stable across Rust releases and is only 64 bits
+- [ ] Add a test that a cache entry is ignored when the Z3 version or engine version changes
+
+### Diagnostics and tooling
+- [ ] `cargo logos verify --message-format json` (and SARIF output for code scanning)
+- [ ] `cargo logos explain <fn>`: print the predicate, the generated SMT-LIB script and any counterexample bindings
+- [ ] `cargo logos watch`: re-run verification on save, using the cache
+- [ ] Action uploads the proof log and SMT scripts as an artifact and writes a job-summary table
+- [ ] Pre-commit recipe and VS Code task for `doctor` and `verify`
+
+### Adoption
+- [ ] `cargo logos new <name>` built into the CLI, so `cargo-generate` is not required
+- [ ] `cargo logos suggest`: scan existing `assert!`/`debug_assert!` checks and propose `#[refine(...)]` preconditions
+- [ ] Worked "port an existing crate" example in `docs/examples.md`
+- [ ] "First proof in 60 seconds" section near the top of the README using a command that works today
+- [ ] Browser playground: paste a predicate, see the SMT and verdict
+
+### Ideas (exploratory)
+- [ ] Differential tests: generate random inputs and check that Rust evaluation agrees with the SMT encoding for lowered predicates
+- [ ] Suggest `ensures` clauses from a function's return expression
+- [ ] Verified-build badge reporting the proof count from the last green run
