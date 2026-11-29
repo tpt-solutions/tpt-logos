@@ -53,6 +53,17 @@ impl Term {
     }
 }
 
+/// An arithmetic subexpression whose value must stay inside its Rust type.
+///
+/// `text` is the SMT-LIB term, `source` is the original Rust fragment for
+/// diagnostics, and `span` points at the subexpression.
+#[derive(Clone, Debug)]
+pub struct Intermediate {
+    pub text: String,
+    pub source: String,
+    pub span: Span,
+}
+
 /// A lowering failure. Messages are written for the person reading a
 /// `compile_error!` in their editor, and the span points at the offending
 /// subexpression so the caret lands on the actual problem.
@@ -100,6 +111,11 @@ pub struct Lowerer<'a> {
     consts: &'a ConstResolver,
     vars: BTreeMap<String, Sort>,
     bindings: BTreeMap<String, Term>,
+    tracking: bool,
+    /// Depth of boolean (condition) context. Arithmetic in a condition is not
+    /// part of the function's value, so its type need not match the return type.
+    suppressed: u32,
+    tracked: Vec<Intermediate>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -108,7 +124,46 @@ impl<'a> Lowerer<'a> {
             consts,
             vars: BTreeMap::new(),
             bindings: BTreeMap::new(),
+            tracking: false,
+            suppressed: 0,
+            tracked: Vec::new(),
         }
+    }
+
+    /// Lower an expression and collect every arithmetic subexpression.
+    ///
+    /// The returned list is in evaluation order, so the whole expression is the
+    /// last entry. Callers use the entries to prove that each intermediate
+    /// result fits its Rust type, not just the final value.
+    pub fn lower_tracked(
+        &mut self,
+        expr: &Expr,
+    ) -> Result<(Term, Vec<Intermediate>), LowerError> {
+        self.tracking = true;
+        self.tracked.clear();
+        let result = self.lower(expr);
+        self.tracking = false;
+        let tracked = std::mem::take(&mut self.tracked);
+        Ok((result?, tracked))
+    }
+
+    fn record_intermediate(&mut self, term: &Term, expr: &Expr) {
+        if self.tracking && self.suppressed == 0 && term.sort == Sort::Int {
+            self.tracked.push(Intermediate {
+                text: term.text.clone(),
+                source: expr_to_string(expr),
+                span: expr.span(),
+            });
+        }
+    }
+
+    /// Run `f` in boolean context: arithmetic inside it does not contribute to
+    /// the function's return value, so it is not tracked.
+    fn with_suppressed<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.suppressed += 1;
+        let result = f(self);
+        self.suppressed -= 1;
+        result
     }
 
     /// Bind a name (for example `result`) to an already-lowered term.
@@ -160,7 +215,8 @@ impl<'a> Lowerer<'a> {
             Expr::MethodCall(method) => self.lower_method_call(method, expr),
             Expr::Field(field) => self.lower_field(field, expr),
             Expr::If(if_expr) => {
-                let condition = self.lower_predicate(&if_expr.cond)?;
+                let condition =
+                    self.with_suppressed(|lowerer| lowerer.lower_predicate(&if_expr.cond))?;
                 let then_term = self.lower_block_tail(&if_expr.then_branch, expr)?;
                 let Some((_, else_expr)) = &if_expr.else_branch else {
                     return Err(LowerError::unsupported(
@@ -175,10 +231,12 @@ impl<'a> Lowerer<'a> {
                         "`if` branches have different sorts",
                     ));
                 }
-                Ok(Term {
+                let term = Term {
                     text: format!("(ite {} {} {})", condition, then_term.text, else_term.text),
                     sort: then_term.sort,
-                })
+                };
+                self.record_intermediate(&term, expr);
+                Ok(term)
             }
             Expr::Block(block) => {
                 let Some(syn::Stmt::Expr(tail, None)) = block.block.stmts.last() else {
@@ -319,7 +377,7 @@ impl<'a> Lowerer<'a> {
 
     fn lower_unary(&mut self, unary: &syn::ExprUnary, expr: &Expr) -> Result<Term, LowerError> {
         let operand = self.lower(&unary.expr)?;
-        match unary.op {
+        let term = match unary.op {
             UnOp::Not(_) => {
                 if operand.sort != Sort::Bool {
                     return Err(LowerError::unsupported(
@@ -327,7 +385,7 @@ impl<'a> Lowerer<'a> {
                         "`!` requires a boolean operand",
                     ));
                 }
-                Ok(Term::boolean(format!("(not {})", operand.text)))
+                Term::boolean(format!("(not {})", operand.text))
             }
             UnOp::Neg(_) => {
                 if operand.sort != Sort::Int {
@@ -336,18 +394,46 @@ impl<'a> Lowerer<'a> {
                         "unary `-` requires an integer operand",
                     ));
                 }
-                Ok(Term::int(format!("(- {})", operand.text)))
+                Term::int(format!("(- {})", operand.text))
             }
-            _ => Err(LowerError::unsupported(
-                expr,
-                "only `!` and unary `-` are supported",
-            )),
+            _ => {
+                return Err(LowerError::unsupported(
+                    expr,
+                    "only `!` and unary `-` are supported",
+                ))
+            }
+        };
+        if matches!(unary.op, UnOp::Neg(_)) {
+            self.record_intermediate(&term, expr);
         }
+        Ok(term)
     }
 
     fn lower_binary(&mut self, binary: &syn::ExprBinary, expr: &Expr) -> Result<Term, LowerError> {
-        let lhs = self.lower(&binary.left)?;
-        let rhs = self.lower(&binary.right)?;
+        // Comparisons and logical connectives produce a boolean, so their
+        // operands are condition context, not part of the returned value.
+        let boolean_operands = matches!(
+            binary.op,
+            BinOp::Eq(_)
+                | BinOp::Ne(_)
+                | BinOp::Lt(_)
+                | BinOp::Le(_)
+                | BinOp::Gt(_)
+                | BinOp::Ge(_)
+                | BinOp::And(_)
+                | BinOp::Or(_)
+        );
+        let (lhs, rhs) = if boolean_operands {
+            self.with_suppressed(|lowerer| {
+                let lhs = lowerer.lower(&binary.left)?;
+                let rhs = lowerer.lower(&binary.right)?;
+                Ok::<_, LowerError>((lhs, rhs))
+            })?
+        } else {
+            let lhs = self.lower(&binary.left)?;
+            let rhs = self.lower(&binary.right)?;
+            (lhs, rhs)
+        };
         let (op, sort) =
             match binary.op {
                 BinOp::Add(_) => ("+", Sort::Int),
@@ -408,10 +494,14 @@ impl<'a> Lowerer<'a> {
             ));
         }
 
-        Ok(Term {
+        let term = Term {
             text: format!("({op} {} {})", lhs.text, rhs.text),
             sort,
-        })
+        };
+        if matches!(op, "+" | "-" | "*") {
+            self.record_intermediate(&term, expr);
+        }
+        Ok(term)
     }
 
     fn lower_call(&mut self, call: &syn::ExprCall, expr: &Expr) -> Result<Term, LowerError> {
@@ -433,24 +523,36 @@ impl<'a> Lowerer<'a> {
         for arg in &call.args {
             args.push(self.lower(arg)?);
         }
-        match (name.as_str(), args.as_slice()) {
-            ("min", [a, b]) => Ok(Term::int(format!("(ite (<= {} {}) {} {})", a.text, b.text, a.text, b.text))),
-            ("max", [a, b]) => Ok(Term::int(format!("(ite (>= {} {}) {} {})", a.text, b.text, a.text, b.text))),
-            ("abs", [a]) => Ok(Term::int(format!("(ite (>= {} 0) {} (- {}))", a.text, a.text, a.text))),
-            ("clamp", [value, low, high]) => Ok(Term::int(format!(
+        let term = match (name.as_str(), args.as_slice()) {
+            ("min", [a, b]) => Term::int(format!(
+                "(ite (<= {} {}) {} {})",
+                a.text, b.text, a.text, b.text
+            )),
+            ("max", [a, b]) => Term::int(format!(
+                "(ite (>= {} {}) {} {})",
+                a.text, b.text, a.text, b.text
+            )),
+            ("abs", [a]) => Term::int(format!("(ite (>= {} 0) {} (- {}))", a.text, a.text, a.text)),
+            ("clamp", [value, low, high]) => Term::int(format!(
                 "(ite (< {} {}) {} (ite (> {} {}) {} {}))",
                 value.text, low.text, low.text, value.text, high.text, high.text, value.text
-            ))),
+            )),
             ("len", [value]) | ("capacity", [value]) | ("count", [value]) => {
                 let symbol = format!("{}_{}", name, sanitize(&value.text));
                 let symbol = self.register_var(&symbol, Sort::Int);
-                Ok(Term::int(symbol))
+                Term::int(symbol)
             }
-            _ => Err(LowerError::unsupported(
-                expr,
-                "unsupported function call or arity; supported: min/2, max/2, abs/1, clamp/3, len/1, capacity/1, count/1",
-            )),
+            _ => {
+                return Err(LowerError::unsupported(
+                    expr,
+                    "unsupported function call or arity; supported: min/2, max/2, abs/1, clamp/3, len/1, capacity/1, count/1",
+                ))
+            }
+        };
+        if matches!(name.as_str(), "min" | "max" | "abs" | "clamp") {
+            self.record_intermediate(&term, expr);
         }
+        Ok(term)
     }
 
     fn lower_method_call(

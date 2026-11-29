@@ -25,7 +25,7 @@ pub use capability::{
 };
 pub use consts::ConstResolver;
 pub use engine::discharge::{discharge, DischargeOptions, DischargeReport};
-pub use engine::predicate::{expr_to_string, LowerError, Lowerer, Term};
+pub use engine::predicate::{expr_to_string, Intermediate, LowerError, Lowerer, Term};
 pub use engine::smt::{Decl, Expect, SmtQuery, Sort};
 pub use oracle::{CommandOracle, OracleAdvice, SmtObligation, VerificationOracle};
 pub use pointer::PointerWidth;
